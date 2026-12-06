@@ -7828,6 +7828,84 @@ class MainActivity : Activity() {
         content.addView(exitBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
         refreshExitBox()
 
+        // ── Box 1a: Preferred exit country (Phase 1). Restores the chooser the
+        // retired AI MODE chip used to be, but transport-wide (MASQUE / WireGuard
+        // / WoW / MiM). Writes the global EXIT_COUNTRY_PREF that the chase in
+        // MsnGuardVpnService reads. Cloudflare is anycast: picking a country is a
+        // best-effort steer (seed walk + rotation), guaranteed only where the
+        // policy has a proven seed for that country+transport. For a hard exit
+        // country use the Exit-Node chain above. One value for all WARP transports.
+        val countryBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, warpC(SURFACE_VARIANT.toLong(), 0xFFFFFFFF), 18, stroke = warpC(DIVIDER.toLong(), 0xFFD5DDE3))
+        }
+        countryBox.addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFF5F56.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFFBD2E.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFF27C93F.toInt()) })
+            })
+            addView(label("\u25B8 " + Strings.t("Exit country"), 11f, primary, TypefaceStyle.MEDIUM).apply { setPadding(dp(10), 0, 0, 0); letterSpacing = 0.06f })
+        })
+        countryBox.addView(label(Strings.t("Steer the WARP/Masque exit to a country. After connect the app checks the real exit IP and rotates the gateway until it matches. Best-effort because Cloudflare is anycast — for a guaranteed country use the Exit-Node chain. One choice for all WARP transports."), 11.5f, MUTED), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8); bottomMargin = dp(12) })
+        val countryChips = listOf("auto", "GB", "US", "DE", "NL", "FR", "SE", "IT", "JP", "SG")
+        val countryChipViews = mutableListOf<TextView>()
+        var exitCountrySel: String =
+            preferences().getString(MsnGuardVpnService.EXIT_COUNTRY_PREF, MsnGuardVpnService.EXIT_COUNTRY_AUTO)
+                ?.trim()?.uppercase(Locale.US) ?: MsnGuardVpnService.EXIT_COUNTRY_AUTO
+        if (exitCountrySel !in countryChips) exitCountrySel = MsnGuardVpnService.EXIT_COUNTRY_AUTO
+        fun refreshCountryRow() {
+            for (chip in countryChipViews) {
+                val code = chip.tag as String
+                val sel = code == exitCountrySel
+                chip.background = if (sel)
+                    roundedBackground(selectedSurface, 12, palette.violet)
+                else roundedBackground(SURFACE, 12, DIVIDER)
+                chip.setTextColor(if (sel) palette.violet else MUTED)
+            }
+        }
+        for (code in countryChips) {
+            val chip = TextView(this).apply {
+                tag = code
+                text = if (code == "auto") Strings.t("Auto") else code
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                typeface = Typefaces.medium(this@MainActivity)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (TunnelStatus.isActive()) { toastShort(Strings.t("Disconnect first to change")); return@setOnClickListener }
+                    if (code == exitCountrySel) return@setOnClickListener
+                    exitCountrySel = code
+                    val editor = preferences().edit()
+                    if (code == MsnGuardVpnService.EXIT_COUNTRY_AUTO) editor.remove(MsnGuardVpnService.EXIT_COUNTRY_PREF)
+                    else editor.putString(MsnGuardVpnService.EXIT_COUNTRY_PREF, code)
+                    editor.commit()
+                    requestFreshScanAfterExitSwitch(if (code == "auto") "Exit country Auto" else "Exit country $code")
+                    ConnectionLog.record("Warp Setting: exit country \u2192 ${if (code == "auto") "Auto" else code}")
+                    refreshCountryRow()
+                    toastShort(Strings.t("Exit country") + ": " + if (code == "auto") Strings.t("Auto") else code)
+                }
+            }
+            countryChipViews.add(chip)
+        }
+        val countryWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var cRow: LinearLayout? = null
+        for ((idx, chip) in countryChipViews.withIndex()) {
+            if (idx % 5 == 0) {
+                cRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                countryWrap.addView(cRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+            }
+            cRow!!.addView(chip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (chip.parent != null && (chip.parent as LinearLayout).indexOfChild(chip) > 0) leftMargin = dp(6) })
+        }
+        countryBox.addView(countryWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        content.addView(countryBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        refreshCountryRow()
+
+
         // ── Box 1b: Endpoint Scanner — Warp Setting only (isolated, reversible)
         // A standalone selector that decides which CIDRs the engine samples.
         // Normal = engine defaults + Scan Mode's IP Version (v4/v6/both).

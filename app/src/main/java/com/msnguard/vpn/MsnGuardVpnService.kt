@@ -515,6 +515,15 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
      */
     private val AI_COUNTRIES = listOf("GB", "US", "IT")
 
+    /**
+     * The country codes the seed walk / rotation budget query RemotePolicy for.
+     * Phase 1 made the chase TARGETED: a chosen exit country seeds and verifies
+     * only that code. With no country set the chase is disabled anyway, so the
+     * fallback (the retired AI set) is never consulted in that case.
+     */
+    private fun exitCountryTargets(): List<String> =
+        sessionExitCountry?.let { listOf(it) } ?: AI_COUNTRIES
+
     /** Guards against a second exit-country evaluation in one session. */
     @Volatile
     private var exitCountryEvaluated = false
@@ -5094,22 +5103,23 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             .getString(EXIT_COUNTRY_PREF, EXIT_COUNTRY_AUTO)?.trim()?.uppercase(Locale.US)
         sessionExitCountry = wantedCountry?.takeIf { it != EXIT_COUNTRY_AUTO && it.length == 2 }
         exitCountryEvaluated = false
-        // AI MODE (v1.9.7): the preference is only honoured on GOOL (WoW). The
-        // field reports are unambiguous — a manual GB endpoint carried traffic
-        // on WoW and never on MASQUE/WireGuard — and MASQUE cannot even dial a
-        // forced MASQUE peer on a WireGuard port (its port list has no 890).
-        // Latching null here, for any transport but GOOL, is the whole fix:
-        // the chip is GOOL-only in the UI, and this guard is what enforces it
-        // even for a stale pref left by an older build (setAiMode wrote GB
-        // under MASQUE in ≤1.9.6) or a restored backup.
-        if (sessionExitCountry != null && (currentProtocol != "GOOL" ||
-                // Gool-over-masque: the exit follows where the masque tunnel
-                // hands the inner registration, not a gateway this service can
-                // force — a forced WG-style seed would be dialed as the masque
-                // outer peer and never handshake. The chase stays classic-only.
-                // WireGuard over MASQUE (3.2.45) arms the same masque carrier,
-                // so the chase is nulled there too.
-                (CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this)))
+        // EXIT COUNTRY (Phase 1, rebased to 3.4.5): the chase is honoured on
+        // the plain WARP transports (MASQUE, WireGuard, WoW/GOOL, MiM), not
+        // GOOL-only. It measures the REAL exit IP after the tunnel is up and
+        // rotates the gateway (clear caches → fresh scan) until the exit
+        // matches the chosen country, within the bounded budget below.
+        // Cloudflare is anycast — the country follows the GATEWAY — so a named
+        // pick is best-effort: it succeeds when a policy seed for that country
+        // and transport exists (see RemotePolicy.exitEndpointsFor), otherwise it
+        // rides the rotation budget and keeps whatever edge answers ("a working
+        // tunnel beats a perfect one"). For a GUARANTEED named-country exit use
+        // the Exit-Node chain (a server you own in that country), not anycast.
+        // The over-masque variants stay excluded exactly as upstream found:
+        // gool-over-masque / wireguard-over-masque hand the exit to the masque
+        // carrier, so a forced WG-style seed never handshakes there — latching
+        // null keeps the chase classic-only for them.
+        if (sessionExitCountry != null &&
+            (CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this))
         ) {
             sessionExitCountry = null
         }
@@ -5170,7 +5180,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             // skip of v1.9.6 — the chase now walks the whole policy list
             // (GB, US, IT) in file order before it ever falls back to a scan.
             val triedSeeds = exitSeedHistory.toSet()
-            val seed = RemotePolicy.exitEndpointsFor(this, AI_COUNTRIES, currentProtocol)
+            val seed = RemotePolicy.exitEndpointsFor(this, exitCountryTargets(), currentProtocol)
                 .firstOrNull { it.endpoint !in triedSeeds }
             if (seed != null) {
                 exitPinPeer = seed.endpoint
@@ -5217,7 +5227,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             // it has — a working tunnel beats a perfect one, and this is the
             // same ceiling that stopped the unbounded evening loop in 1.9.6.
             exitRotationsLeft = if (sessionExitCountry != null) {
-                RemotePolicy.exitEndpointsFor(this, AI_COUNTRIES, currentProtocol).size
+                RemotePolicy.exitEndpointsFor(this, exitCountryTargets(), currentProtocol).size
                     .coerceAtLeast(EXIT_ROTATION_BUDGET)
             } else {
                 0
@@ -7427,11 +7437,12 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 ConnectionLog.record("Exit country unknown; leaving the tunnel as it is")
                 return@execute
             }
-            // AI Mode accepts ANY of the AI countries (v1.9.7): GB, US and IT
-            // exits all open Gemini, and the seed walk tries them in policy
-            // order. The verdict matches as soon as the measured exit lands
-            // in one of them — the pin is then banked for the next connect.
-            if (actual == wanted || (sessionExitCountry != null && actual in AI_COUNTRIES)) {
+            // The verdict is STRICT for a chosen country: the chase succeeded
+            // only when the measured exit equals the wanted code (the old AI
+            // set accepted GB/US/IT interchangeably, which would mark a DE pick
+            // satisfied by a GB exit). Unknown was handled above — a working,
+            // unmeasured tunnel is left alone.
+            if (actual == wanted) {
                 ConnectionLog.record("Exit country $actual matches the preference")
                 // On a pinned session the lastconn files are NOT this session's
                 // endpoint — the core does not save a forced peer — so the pin

@@ -12,6 +12,9 @@ val targetAbis = (project.findProperty("targetAbi") as String?)
     ?.filter(String::isNotEmpty)
     ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 val releaseKeystore = project.findProperty("aetheryKeystore") as String?
+// Local-only: build against the prebuilt native libs already in jniLibs/
+// (skip the Rust core + CMake, whose NDK toolchain is x86_64-only here).
+val usePrebuiltNative = project.hasProperty("usePrebuiltNative")
 
 kotlin {
     compilerOptions {
@@ -50,8 +53,10 @@ android {
 
     externalNativeBuild {
         cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            if (!usePrebuiltNative) {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
+            }
         }
     }
 
@@ -167,7 +172,7 @@ val buildLanternSidecar = tasks.register<Exec>("buildLanternSidecar") {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(buildLanternSidecar)
+    if (!usePrebuiltNative) dependsOn(buildLanternSidecar)
 }
 
     dependencies {
@@ -193,6 +198,7 @@ tasks.named("preBuild").configure {
 }
 
 targetAbis.forEach { abi ->
+    if (usePrebuiltNative) return@forEach
     val taskName = "buildRustCore${abi.split('-').joinToString("") { it.replaceFirstChar(Char::uppercase) }}"
     tasks.register<Exec>(taskName) {
         group = "build"
