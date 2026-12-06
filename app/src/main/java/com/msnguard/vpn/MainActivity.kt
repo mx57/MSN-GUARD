@@ -7850,7 +7850,13 @@ class MainActivity : Activity() {
             addView(label("\u25B8 " + Strings.t("Exit country"), 11f, primary, TypefaceStyle.MEDIUM).apply { setPadding(dp(10), 0, 0, 0); letterSpacing = 0.06f })
         })
         countryBox.addView(label(Strings.t("Steer the WARP/Masque exit to a country. After connect the app checks the real exit IP and rotates the gateway until it matches. Best-effort because Cloudflare is anycast — for a guaranteed country use the Exit-Node chain. One choice for all WARP transports."), 11.5f, MUTED), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8); bottomMargin = dp(12) })
-        val countryChips = listOf("auto", "GB", "US", "DE", "NL", "FR", "SE", "IT", "JP", "SG")
+        // Realistically reachable WARP/Masque exits (Cloudflare anycast):
+        // the big EU/US colos the app's own code and policy reference
+        // (FRA/AMS/LHR/IAD + a few). JP/SG are NOT included — from an RU/CIS
+        // source the anycast rarely lands there and the policy has no seed,
+        // so offering them would mislead. Keep this list honest: a country
+        // only belongs here if the gateway rotation can actually land it.
+        val countryChips = listOf("auto", "GB", "US", "DE", "NL", "FR", "SE", "IT")
         val countryChipViews = mutableListOf<TextView>()
         var exitCountrySel: String =
             preferences().getString(MsnGuardVpnService.EXIT_COUNTRY_PREF, MsnGuardVpnService.EXIT_COUNTRY_AUTO)
@@ -7884,6 +7890,15 @@ class MainActivity : Activity() {
                     if (code == MsnGuardVpnService.EXIT_COUNTRY_AUTO) editor.remove(MsnGuardVpnService.EXIT_COUNTRY_PREF)
                     else editor.putString(MsnGuardVpnService.EXIT_COUNTRY_PREF, code)
                     editor.commit()
+                    // Freshen the policy seeds for the chosen country before the
+                    // next connect: the chase's reliability for a named exit comes
+                    // from RemotePolicy.exitEndpointsFor(country, transport), so a
+                    // targeted refresh right after the pick means the first
+                    // connect after the change can already use the author's newest
+                    // documented gateway for this country. Skipped for "auto"
+                    // (no chase, no need).
+                    if (code != MsnGuardVpnService.EXIT_COUNTRY_AUTO)
+                        RemotePolicy.refreshIfDue(this@MainActivity, force = true)
                     requestFreshScanAfterExitSwitch(if (code == "auto") "Exit country Auto" else "Exit country $code")
                     ConnectionLog.record("Warp Setting: exit country \u2192 ${if (code == "auto") "Auto" else code}")
                     refreshCountryRow()
