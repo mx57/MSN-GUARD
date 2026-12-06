@@ -456,6 +456,14 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
     private var sessionExitCountry: String? = null
 
     /**
+     * Adaptive engine (P0, observe-only): the network the current session
+     * started on, latched in startTunnel like [sessionExitCountry] so a late
+     * verdict is always attributed to the network that produced it.
+     */
+    @Volatile
+    private var adaptiveNet = com.msnguard.vpn.adaptive.NetKey.Net("unknown", "unknown", 0L)
+
+    /**
      * Did this session raise the SHARD listener used for identity provisioning?
      *
      * Set by [provisionIdentityThroughShard] when it started xray itself, and
@@ -5040,6 +5048,26 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
      * Start a tunnel. Always whole-device VPN mode — proxy mode was removed, so
      * there is no longer a `vpnMode` parameter to branch on.
      */
+    /**
+     * Adaptive P0: the arm id the current session corresponds to, so the
+     * oracle's verdict is attributed to the preset actually in effect. The
+     * user's own picks (not yet the engine's) map onto catalog arms; an
+     * unmapped combination reports null and the verdict is still logged, just
+     * not attributed — which is exactly the honest answer.
+     */
+    private fun adaptiveArmIdForCurrentSession(): String? {
+        val proto = currentProtocol.lowercase()
+        val engine = TunEnginePref.get(this)
+        return when (proto) {
+            "wireguard" -> "wg." + (if (engine == TunEnginePref.HEV) "hev" else "zeptun") + "." +
+                CoreConfig.warpScannerMode(this).removePrefix("ptech-").let { if (it == "ipv4") "ptech4" else it }
+            "masque" -> "masque.default"
+            "gool" -> "gool.classic"
+            "mim" -> "mim.default"
+            else -> null
+        }
+    }
+
     private fun startTunnel(config: String) {
         // Satisfy the startForeground contract BEFORE any early return: a tile
         // tap on an already-live (Foxy-invisible) session used to reach this
@@ -5077,6 +5105,14 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
 
         currentProtocol = config.substringAfter("\"protocol\":\"").substringBefore('"').uppercase()
         currentVpnIp = ""
+        // Adaptive engine P0 (observe-only): fingerprint the network this
+        // session starts on. Cheap (cached 30 min per network, passive axes
+        // from the existing log + two TCP micro-probes) and can never throw.
+        // The verdict side (onTunnelVerified) fires once SOCKS is ready.
+        runCatching {
+            adaptiveNet = com.msnguard.vpn.adaptive.AdaptiveSupervisor.onConnectAttempt(
+                this, emptyList())
+        }
         // Real connect steps for this transport — drives the "· n/N" counter
         // on the connecting line (and gates the log-driven milestone mapper to
         // this session's CONNECTING phase). Tor reports a continuous bootstrap
@@ -6661,6 +6697,18 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 repostNotification()
                 sendStatus(STATUS_CONNECTED)
                 ConnectionLog.record("aether SOCKS listener up at " + listenAddress + " — connected")
+                // Adaptive engine, P0 (docs/plans/adaptive-antidpi-engine.md):
+                // observe-only. The oracle probes real targets through this
+                // very listener and feeds the per-network bandit; nothing is
+                // applied to the session yet. Background thread by contract
+                // (we ARE the worker), and it can never throw or block the
+                // connect: the verdict budget is bounded (4×5s + 6s worst case)
+                // and runs after CONNECTED was already reported.
+                runCatching {
+                    val armId = adaptiveArmIdForCurrentSession()
+                    com.msnguard.vpn.adaptive.AdaptiveSupervisor.onTunnelVerified(
+                        this, adaptiveNet, port, armId)
+                }
                 // 3.2.47: the DNS cache's post-connect refresh pass — re-asks
                 // the nearly-expired names before the user opens an app. Purely
                 // additive: it only feeds the cache, never serves an app.
