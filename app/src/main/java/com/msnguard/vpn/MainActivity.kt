@@ -385,6 +385,18 @@ class MainActivity : Activity() {
      */
     private var coreExitIp = ""
     private var coreExitCountry = ""
+    /**
+     * Exit detail lines for the card, resolved from [coreExitIp] by the geo
+     * lookup: the city the exit gateway sits in, its operator and autonomous
+     * system. Display only — never feeds the rotation, which is country-based.
+     * Cleared whenever the measured address changes so a stale city cannot
+     * ride onto a new exit.
+     */
+    private var coreExitCity = ""
+    private var coreExitIsp = ""
+    private var coreExitAsn = ""
+    /** The address the city/isp/asn above describe. Guards against stale detail. */
+    private var exitDetailIp = ""
     /** Generation counter for country lookups, so a stale one cannot repaint. */
     @Volatile private var countryRequest = 0
     /**
@@ -434,13 +446,14 @@ class MainActivity : Activity() {
                 if (ip.isNotBlank()) {
                     coreExitIp = ip
                     coreExitCountry = ""
+                    coreExitCity = ""; coreExitIsp = ""; coreExitAsn = ""
                     // The core reports an exit only after the tunnel is stable.
                     // Do not start country work while the dial is still connecting.
                     if (!exitLookupAllowed) return
                     // An in-flight HTTP lookup must not overwrite this with the
                     // carrier's address when it finishes late.
                     ipRequest++
-                    exitNodeCard.render(ip, null, isTunnelActive())
+                    renderExitCard(ip, "", isTunnelActive())
                     if (isTunnelActive()) updateNotificationHealth(ip = ip)
                     // The country is a property of the address, not of the link the
                     // question travels over, so it can be asked over the carrier.
@@ -1987,11 +2000,7 @@ class MainActivity : Activity() {
         // request from this process could add is more accurate.
         if (coreExitIp.isNotBlank()) {
             ipRequest++
-            exitNodeCard.render(
-                coreExitIp,
-                coreExitCountry.takeIf { it.isNotBlank() },
-                isTunnelActive(),
-            )
+            renderExitCard(coreExitIp, coreExitCountry.takeIf { it.isNotBlank() } ?: "", isTunnelActive())
             // A tap on the card with the country still missing should retry it.
             if (coreExitCountry.isBlank()) resolveExitCountry(coreExitIp)
             return
@@ -2060,7 +2069,7 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 ipRetryAttempt = 0
-                exitNodeCard.render(ip, country.takeIf { it.isNotBlank() }, isTunnelActive())
+                renderExitCard(ip, country, isTunnelActive())
                 if (isTunnelActive() && ip != "IP unavailable") {
                     updateNotificationHealth(ip = ip)
                     // Tor is the case that needs this: Cloudflare reports loc=T1
@@ -2194,11 +2203,32 @@ class MainActivity : Activity() {
     private fun clearCoreExitIp() {
         coreExitIp = ""
         coreExitCountry = ""
+        coreExitCity = ""; coreExitIsp = ""; coreExitAsn = ""
+        exitDetailIp = ""
         countryRequest++
     }
 
     /**
-     * Resolves which country [ip] is in, and repaints the card when it lands.
+     * Repaints the exit card for [ip]/[country], attaching the city/ISP/ASN the
+     * geo lookup resolved — but only when those details belong to this exact
+     * address. A detail line that rode over from a previous exit is the kind of
+     * lie this card is built to avoid, so a mismatched [exitDetailIp] renders the
+     * bare country/flag line as before.
+     */
+    private fun renderExitCard(ip: String, country: String, tunnelled: Boolean) {
+        val fresh = ip.isNotBlank() && exitDetailIp == ip
+        exitNodeCard.render(
+            address = ip,
+            countryCode = country.takeIf { it.isNotBlank() },
+            tunnelled = tunnelled,
+            city = if (fresh) coreExitCity.takeIf { it.isNotBlank() } else null,
+            isp = if (fresh) coreExitIsp.takeIf { it.isNotBlank() } else null,
+            asn = if (fresh) coreExitAsn.takeIf { it.isNotBlank() } else null,
+        )
+    }
+
+    /**
+     * Resolves the country (and the card's city/ISP/ASN detail) for [ip].
      *
      * Why this is a separate HTTP call rather than part of the core's in-tunnel
      * measurement: the core can only ask DNS, and DNS exposes the RIR
@@ -2221,46 +2251,31 @@ class MainActivity : Activity() {
         // coreExitIp blank, so it needs its own record of what was asked.
         countryLookupIp = ip
         Thread {
-            val country = runCatching { fetchCountryFor(ip) { exitLookupAllowed && request == countryRequest } }.getOrNull()
+            val info = runCatching {
+                if (!(exitLookupAllowed && request == countryRequest)) null
+                else ExitGeo.infoOf(ip)
+            }.getOrNull()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (!exitLookupAllowed) return@runOnUiThread
                 // A newer measurement (or a disconnect) superseded this lookup.
                 if (request != countryRequest || countryLookupIp != ip) return@runOnUiThread
-                if (country.isNullOrBlank()) return@runOnUiThread
-                coreExitCountry = country
-                exitNodeCard.render(ip, country, isTunnelActive())
-                // The notification names the exit country too. Psiphon reports
-                // its own through onConnectedServerRegion and wins; this is the
-                // fallback for transports that cannot self-report.
-                updateNotificationHealth(country = country)
+                if (info == null || info.isEmpty) return@runOnUiThread
+                // Bind the details to the address they describe before painting.
+                exitDetailIp = ip
+                info.city?.let { coreExitCity = it }
+                info.isp?.let { coreExitIsp = it }
+                info.asn?.let { coreExitAsn = it }
+                info.country?.let {
+                    coreExitCountry = it
+                    // The notification names the exit country too. Psiphon reports
+                    // its own through onConnectedServerRegion and wins; this is the
+                    // fallback for transports that cannot self-report.
+                    updateNotificationHealth(country = it)
+                }
+                renderExitCard(ip, coreExitCountry, isTunnelActive())
             }
         }.start()
-    }
-
-    /** Two-letter country code for [ip], or null when no endpoint answers. */
-    private fun fetchCountryFor(ip: String, allowed: () -> Boolean): String? {
-        for (template in COUNTRY_LOOKUP_URLS) {
-            if (!allowed()) return null
-            try {
-                val connection = (URL(template.format(ip)).openConnection() as HttpURLConnection)
-                    .apply {
-                        connectTimeout = IP_TIMEOUT_MS
-                        readTimeout = IP_TIMEOUT_MS
-                        requestMethod = "GET"
-                    }
-                try {
-                    if (connection.responseCode !in 200..299) continue
-                    val body = connection.inputStream.bufferedReader().use { it.readText() }
-                    COUNTRY_CODE_JSON.find(body)?.groupValues?.get(1)?.let { return it.uppercase() }
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (_: Throwable) {
-                // Try the next endpoint.
-            }
-        }
-        return null
     }
 
     // The four main-screen selector rows (MODE / LOG / PERF / SCAN) are gone.

@@ -135,6 +135,9 @@ class ExitNodeCard(
      * @param address raw address as reported by the trace endpoint; may be v4 or v6
      * @param countryCode two-letter code, or null/blank when unknown
      * @param tunnelled true when the tunnel is up, which changes the caption
+     * @param city exit city from the geo lookup (display only, may be null)
+     * @param isp exit network operator/ASN holder (display only, may be null)
+     * @param asn autonomous system, e.g. "AS13335" (display only, may be null)
      */
     fun render(
         address: String,
@@ -142,6 +145,9 @@ class ExitNodeCard(
         tunnelled: Boolean,
         measuring: Boolean = false,
         note: String? = null,
+        city: String? = null,
+        isp: String? = null,
+        asn: String? = null,
     ) {
         keyView.text = if (tunnelled) Strings.t("EXIT NODE") else Strings.t("YOUR IP")
         if (address.isBlank() || address == UNAVAILABLE) {
@@ -179,16 +185,26 @@ class ExitNodeCard(
         }
         flagView.text = IpFormatter.flag(countryCode)
         val country = countryCode?.trim()?.uppercase().orEmpty()
-        // Country only — city was explicitly not wanted, and the trace endpoint
-        // does not return one anyway.
-        locView.text = when {
-            country.isNotEmpty() && tunnelled -> Strings.tf("%s · tunnelled", country)
-            country.isNotEmpty() -> country
-            tunnelled -> Strings.t("tunnelled")
-            else -> Strings.t("not tunnelled")
+        // Detail line: country (or tunnelled flag) up front, then whatever the
+        // geo lookup knows — city, then ISP/ASN. Each piece is optional: a free
+        // endpoint may answer only some fields, and a private/unknown address
+        // answers none, in which case this is exactly the old country-only line.
+        // Joined with a middot so it stays a single readable caption.
+        val detail = buildList {
+            when {
+                country.isNotEmpty() && tunnelled -> add("$country · ${Strings.t("tunnelled")}")
+                country.isNotEmpty() -> add(country)
+                tunnelled -> add(Strings.t("tunnelled"))
+                else -> add(Strings.t("not tunnelled"))
+            }
+            city?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            isp?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            asn?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
         }
-        // Accessibility reads the full address; the visual is the shortened one.
-        contentDescription = "${keyView.text}: ${fit.full}${if (country.isNotEmpty()) "، $country" else ""}"
+        locView.text = detail.joinToString(" · ")
+        // Accessibility reads the full address and every detail piece.
+        contentDescription = "${keyView.text}: ${fit.full}" +
+            detail.joinToString(separator = " · ", prefix = " · ")
     }
 
     fun pushSample(value: Float) = spark.push(value)
