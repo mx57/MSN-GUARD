@@ -68,8 +68,8 @@ class MasqueExitNodeContractTest(unittest.TestCase):
 
     def test_version_pins_match_the_current_release_line(self):
         text = BUILD.read_text()
-        self.assertIn("versionCode = 450", text)
-        self.assertIn('versionName = "3.2.1"', text)
+        self.assertIn("versionCode = 451", text)
+        self.assertIn('versionName = "3.2.2"', text)
 
 
 if __name__ == "__main__":

@@ -29,8 +29,8 @@ android {
         applicationId = "com.msnguard.vpn"
         minSdk = 26
         targetSdk = 36
-        versionCode = 450
-        versionName = "3.2.1"
+        versionCode = 451
+        versionName = "3.2.2"
         // The encoded CI value is safe in generated Kotlin source. This is still extractable from an APK.
         val relaySecret = System.getenv("MSN_IDENTITY_RELAY_HMAC").orEmpty()
         val relayEncoded = Base64.getEncoder().encodeToString(relaySecret.toByteArray(Charsets.UTF_8))
@@ -92,8 +92,8 @@ android {
         }
         resources {
             // Netty jars each ship META-INF/INDEX.LIST + version properties +
-            // license notices — ten identical entries once every module is on
-            // the classpath, which mergeReleaseJavaResource refuses outright
+            // license notices — ten identical entries once every module is on the
+            // classpath, which mergeReleaseJavaResource refuses outright
             // (FoXy transport bring-in, only these resource names).
             pickFirsts += setOf(
                 "META-INF/INDEX.LIST",
