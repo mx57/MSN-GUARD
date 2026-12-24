@@ -38,6 +38,42 @@ jobs:
           git fetch origin master
           git checkout -q FETCH_HEAD
 
+      # Fail in seconds when any of the five release secrets is absent or
+      # the keystore does not open, BEFORE any toolchain runs — so a
+      # half-configured repo produces a clear error, not a tag with no
+      # release behind it.
+      - name: Pre-flight the release secrets
+        env:
+          AETHERY_KEYSTORE_BASE64: ${{ secrets.AETHERY_KEYSTORE_BASE64 }}
+          AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
+          AETHERY_KEY_ALIAS: ${{ secrets.AETHERY_KEY_ALIAS }}
+          AETHERY_KEY_PASSWORD: ${{ secrets.AETHERY_KEY_PASSWORD }}
+          MSN_IDENTITY_RELAY_HMAC: ${{ secrets.MSN_IDENTITY_RELAY_HMAC }}
+        run: |
+          missing=0
+          for v in AETHERY_KEYSTORE_BASE64 AETHERY_KEYSTORE_PASSWORD AETHERY_KEY_ALIAS AETHERY_KEY_PASSWORD MSN_IDENTITY_RELAY_HMAC; do
+            if [ -z "${!v}" ]; then
+              echo "missing secret: $v" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "" >&2
+            echo "Add the five secrets under Settings > Secrets and variables > Actions," >&2
+            echo "then run this workflow again." >&2
+            exit 1
+          fi
+          if [ "${#MSN_IDENTITY_RELAY_HMAC}" -lt 16 ]; then
+            echo "MSN_IDENTITY_RELAY_HMAC looks too short to be the real key" >&2
+            exit 1
+          fi
+          echo "$AETHERY_KEYSTORE_BASE64" | base64 -d > release.keystore
+          if ! keytool -list -keystore release.keystore -storepass "$AETHERY_KEYSTORE_PASSWORD" > /dev/null 2>&1; then
+            echo "AETHERY_KEYSTORE_BASE64 + AETHERY_KEYSTORE_PASSWORD do not open a keystore" >&2
+            exit 1
+          fi
+          echo "all five release secrets present; keystore opens"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -104,24 +140,6 @@ jobs:
           esac
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
-      # The tag is created at the head this job is building, so the release
-      # always names the exact tree the APKs come from. In tag-push mode the
-      # tag exists already and this step only verifies it belongs to this
-      # history; a re-run of a failed release finds its own tag and reuses it.
-      - name: Point the tag at this build
-        run: |
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
-            if ! git merge-base --is-ancestor HEAD "refs/tags/$TAG" && \
-               ! git merge-base --is-ancestor "refs/tags/$TAG" HEAD; then
-              echo "tag $TAG exists on unrelated history — refusing to move it" >&2; exit 1
-            fi
-            echo "tag $TAG already present"
-          else
-            git tag "$TAG"
-            git push origin "refs/tags/$TAG"
-          fi
-
       - name: Build hev-socks5-tunnel (ndk-build)
         run: |
           set -e
@@ -161,6 +179,26 @@ jobs:
               grep -q "Verified using v$scheme scheme.*: true" "$apk.signing.txt"
             done
           done
+
+      # The tag lands only after the build and the signature checks have
+      # passed: a failed build can never orphan a tag. It still points at
+      # the head this job built, so a release always names the exact tree
+      # its APKs came from. In tag-push mode the tag exists already and this
+      # step only verifies it belongs to this history; a re-run of a failed
+      # release finds its own tag and reuses it.
+      - name: Point the tag at this build
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            if ! git merge-base --is-ancestor HEAD "refs/tags/$TAG" && \
+               ! git merge-base --is-ancestor "refs/tags/$TAG" HEAD; then
+              echo "tag $TAG exists on unrelated history — refusing to move it" >&2; exit 1
+            fi
+            echo "tag $TAG already present"
+          else
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
 
       - name: Publish the GitHub release
         env:
