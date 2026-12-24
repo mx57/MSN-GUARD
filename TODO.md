@@ -45,15 +45,12 @@ Six commits on master, each byte-verified against the validated local tree
       or nothing-sendable = unknown. Engine + contract only; the ladder
       wiring is WIP-2 below. Contract:
       tests/test_udp_egress_probe_contract.py.
-- [ ] `ci: add one-click release workflow` — BLOCKED, NOT ON MASTER. The
-      session's write channel is a GitHub App that lacks the repository
-      **Workflows: write** permission: pushing anything under
-      `.github/workflows/` is refused with `403 Resource not accessible by
-      integration` (normal files push fine — six session commits did). The
-      finished, reviewed workflow is parked verbatim in
-      `.hermes/plans/2026-12-24_161052-release-automation.md` with two
-      finish options (grant the App permission, or one-time manual add +
-      trigger). Next session: read that plan first.
+- [x] `ci: add one-click release workflow` — DONE later the same day by
+      the release-transport session (dcc373d): the parked YAML pushed
+      verbatim, blob-verified, once an owner-supplied PAT with `workflow`
+      scope replaced the 403-bound App channel for workflow files.
+      Triggering is deferred — the five repo secrets are still missing;
+      see the release-transport session log below.
 - [x] `release: bump version to 3.2.2 (451)` — be5ee77a, plus 46c7e38f
       `fix: restore the original comment wrap in the version bump` (the bump
       push carried a two-line comment rewrap slip — caught by the post-push
@@ -64,6 +61,46 @@ Six commits on master, each byte-verified against the validated local tree
 Release status: master is at 451/"3.2.2" and ready to cut **v3.2.2**; the
 only missing step is the parked release workflow — see the plan file above
 and the Release section at the bottom of this file.
+
+### 2026-12-24 (later same day, release-transport session) — OPEN
+
+Owner task: cut the v3.2.2 release on CI. State on entry: every `build.yml`
+run ever made on this mirror was red, all at the same one-line guard inside
+"Build Release APKs" — `MSN_IDENTITY_RELAY_HMAC secret is required for
+relay builds` (exit 1 before gradle starts). The repo has NO action secrets
+at all: AETHERY_KEYSTORE_BASE64, AETHERY_KEYSTORE_PASSWORD,
+AETHERY_KEY_ALIAS, AETHERY_KEY_PASSWORD, MSN_IDENTITY_RELAY_HMAC — all
+MISSING. The code is not broken; CI is red only for the missing secrets.
+
+Done this session:
+
+- [x] `ci: add one-click release workflow` — dcc373d — the parked YAML
+      pushed verbatim from the plan (local git hash-object == pushed blob
+      SHA, c39df715) through a classic PAT with `workflow` scope supplied
+      by the owner in chat. The App channel stays 403 for workflow files;
+      the PAT is the standing workaround for those. Per repo rule 4 the
+      pasted token counts as compromised — owner to revoke/rotate it once
+      the release is out.
+
+Blocked on the owner before the release can be cut:
+
+1. Add the five secrets (Settings → Secrets and variables → Actions):
+   AETHERY_KEYSTORE_BASE64 (base64 of the real keystore),
+   AETHERY_KEYSTORE_PASSWORD, AETHERY_KEY_ALIAS, AETHERY_KEY_PASSWORD,
+   MSN_IDENTITY_RELAY_HMAC. Only the owner holds the real values —
+   invented substitutes (a random keystore, a random HMAC) would ship a
+   broken app: wrong signing identity, dead relay provisioning.
+2. Then trigger "Release APK" (Actions tab → Run workflow, tag input
+   empty): it derives v3.2.2 from versionName, tags the built tree,
+   builds the signed ABI-split APKs and publishes the GitHub release with
+   the APKs attached. The standing build.yml reds clear on the next push
+   too. Do NOT trigger before the secrets exist: release.yml creates and
+   pushes tag v3.2.2 BEFORE building, and the HMAC guard would kill the
+   build — a tag would sit on the repo with no release behind it.
+
+Next improvement once the secrets land: move the "Point the tag at this
+build" step after the build (or pre-flight the five secrets at job start)
+so a bad run cannot orphan a tag.
 
 ## WIP — ready, blocked only by edit transport
 
@@ -241,18 +278,22 @@ File 2: app/src/main/java/com/msnguard/vpn/SmartSplit.kt (trap 1, ~line 53):
 
 ## Release — v3.2.2 (first mirror release on this line)
 
-Master is at 451/"3.2.2" (46c7e38f) and the local gates are green. The
-release is one step away, parked in
-`.hermes/plans/2026-12-24_161052-release-automation.md`: either grant the
-GitHub App the repository Workflows:write permission (then the next session
-pushes release.yml and triggers it via a `release`-branch commit), or add
-`.github/workflows/release.yml` by hand from the plan and run it
-(workflow_dispatch, or push a commit to a `release` branch). The workflow
-derives tag v3.2.2 from versionName, tags the built tree, builds the signed
-ABI-split APKs (needs the build.yml secrets) and publishes the GitHub
-release with the APKs attached. Fallback without any workflow: tag
-v3.2.2 at 46c7e38f and attach the `apks` artifacts of the green build.yml
-run on that commit.
+STATUS (2026-12-24, release-transport session): release.yml IS ON MASTER —
+commit dcc373d, registered as "Release APK" (triggers: workflow_dispatch,
+a `v*` tag push, or a push to the `release` branch). Everything code-side
+is in place: 451/"3.2.2", version-pinned contract tests green locally. The
+ONLY blocker is the five missing repo secrets — exact list and evidence in
+the release-transport session log above. Record correction: the previous
+text here pointed at "the green build.yml run on 46c7e38f" as a fallback —
+no green run ever existed on this mirror; every build.yml run died at the
+MSN_IDENTITY_RELAY_HMAC guard before gradle started, so that fallback was
+never executable.
+
+Once the owner has added the five secrets: Actions → "Release APK" → Run
+workflow (tag input empty). The workflow derives v3.2.2 from versionName,
+tags the built tree, builds the signed ABI-split APKs and publishes the
+GitHub release with the APKs attached. Until then: do not trigger — it
+would push tag v3.2.2 and then fail the build, orphaning the tag.
 
 ## Environment notes (keep for the next session)
 
@@ -271,7 +312,9 @@ run on that commit.
   way and repaired same-session (46c7e38f). Files over ~300 KB
   (MainActivity.kt ~532 KB, MsnGuardVpnService.kt ~408 KB) do not fit the
   channel at all; any file under `.github/workflows/` is refused with 403
-  (App lacks Workflows:write) — see the Release section.
+  (App lacks Workflows:write) — see the Release section. Workflow files
+  now go through an owner-provided classic PAT with `workflow` scope
+  (release-transport session, dcc373d).
 
 ## Ideas bank (carried from the daily prompt, annotated with reality checks)
 
