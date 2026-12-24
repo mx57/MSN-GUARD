@@ -4,6 +4,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 
 /**
  * One probe: does a real request survive this SOCKS5 port?
@@ -16,12 +19,43 @@ import java.net.Socket
  * dead. Writing the SOCKS5 handshake by hand lets the hostname travel inside the
  * tunnel as an ATYP=3 request, which is also how the app's real traffic will go.
  *
+ * ## Why TLS on 443, not plaintext on 80
+ *
+ * The probe used to be a plaintext HTTP GET on port 80. That measured the wrong
+ * thing twice over:
+ *
+ *  - All three targets shared that one port, so one exit whose provider filters
+ *    or rewrites cleartext HTTP — captive middleboxes, forced transparent
+ *    proxies — broke all three probes at once and a healthy node was written
+ *    off as dead. The same failure mode the transport list already avoids by
+ *    preferring 443 everywhere else.
+ *  - The pool's own nodes are TLS-terminated CDN paths and the user's real
+ *    traffic is overwhelmingly TLS on 443. A verdict from port 80 said the exit
+ *    could speak cleartext HTTP to three specific hosts, not that it can carry
+ *    the tunnel's actual traffic.
+ *
+ * So the probe now rides the same path real traffic rides: SOCKS CONNECT to
+ * host:443, then a real TLS handshake with the target's name in the SNI, then
+ * the HTTP exchange inside TLS. The routing rule in `ShardConfigs` derives its
+ * host and port lists from [TARGETS], so it follows automatically.
+ *
  * ## What counts as a pass
  *
  * A 204 with no body, from a host that answers 204 and nothing else. That makes
  * the check unambiguous: any other status, any body, or a captive portal's
  * redirect is a failure. The publisher's own health check uses this same class of
- * endpoint for the same reason.
+ * endpoint for the same reason. TLS changes the transport under the exchange,
+ * not the criteria: a tampered or redirected response still fails, it just has
+ * to arrive as valid TLS first — which is itself part of what is being measured.
+ *
+ * ## What this deliberately does not check
+ *
+ * Hostname verification is left to the platform defaults for raw SSLSockets:
+ * the chain is validated against the system trust store, but the probe does not
+ * add a HostnameVerifier pass. This is a liveness probe, not an identity proof —
+ * it asks "can this node carry a TLS exchange to a known CDN", and the three
+ * targets are operator-owned endpoints whose value here is that they answer
+ * nothing but the expected status.
  */
 object ShardProbe {
 
@@ -30,12 +64,14 @@ object ShardProbe {
      *
      * Three different operators, because a single endpoint conflates "node is
      * broken" with "this one site is unreachable from this exit". The 20-of-28
-     * live-pool measurement used exactly this ladder.
+     * live-pool measurement used exactly this ladder. All on 443: each of the
+     * three serves the check over TLS, and one port for every target keeps the
+     * routing rule (which derives [RULE_PORTS] from this list) a single pin.
      */
     private val TARGETS = listOf(
-        Triple("cp.cloudflare.com", "/generate_204", 80),
-        Triple("www.gstatic.com", "/generate_204", 80),
-        Triple("captive.apple.com", "/hotspot-detect.html", 80),
+        Triple("cp.cloudflare.com", "/generate_204", 443),
+        Triple("www.gstatic.com", "/generate_204", 443),
+        Triple("captive.apple.com", "/hotspot-detect.html", 443),
     )
 
     /**
@@ -106,13 +142,13 @@ object ShardProbe {
                 } catch (e: Exception) {
                     return Result.NODE_DEAD to "tcp connect failed: ${e.javaClass.simpleName}"
                 }
-                val output = socket.getOutputStream()
-                val input = socket.getInputStream()
+                val socksOut = socket.getOutputStream()
+                val socksIn = socket.getInputStream()
 
                 // Greeting: SOCKS5, one method, no auth.
-                try { output.write(byteArrayOf(0x05, 0x01, 0x00)); output.flush() }
+                try { socksOut.write(byteArrayOf(0x05, 0x01, 0x00)); socksOut.flush() }
                 catch (_: Exception) { return Result.NODE_DEAD to "socks greeting write failed" }
-                val greeting = readExactly(input, 2) ?: return Result.NODE_DEAD to "socks greeting no reply"
+                val greeting = readExactly(socksIn, 2) ?: return Result.NODE_DEAD to "socks greeting no reply"
                 if (greeting[0] != 0x05.toByte() || greeting[1] != 0x00.toByte()) {
                     return Result.NODE_DEAD to "socks greeting rejected 0x${greeting[1].toInt().and(0xFF).toString(16)}"
                 }
@@ -128,10 +164,10 @@ object ShardProbe {
                 System.arraycopy(hostBytes, 0, request, 5, hostBytes.size)
                 request[5 + hostBytes.size] = ((port shr 8) and 0xFF).toByte()
                 request[6 + hostBytes.size] = (port and 0xFF).toByte()
-                try { output.write(request); output.flush() }
+                try { socksOut.write(request); socksOut.flush() }
                 catch (_: Exception) { return Result.NODE_DEAD to "socks connect write failed" }
 
-                val reply = readExactly(input, 4) ?: return Result.NODE_DEAD to "socks connect no reply"
+                val reply = readExactly(socksIn, 4) ?: return Result.NODE_DEAD to "socks connect no reply"
                 if (reply[1] != 0x00.toByte()) {
                     return Result.NODE_DEAD to "socks reply 0x${reply[1].toInt().and(0xFF).toString(16)} for $host"
                 }
@@ -139,11 +175,38 @@ object ShardProbe {
                 val addressLength = when (reply[3].toInt() and 0xFF) {
                     0x01 -> 4
                     0x04 -> 16
-                    0x03 -> (readExactly(input, 1)?.get(0)?.toInt()?.and(0xFF)) ?: return Result.NODE_DEAD to "socks bnd addr len missing"
+                    0x03 -> (readExactly(socksIn, 1)?.get(0)?.toInt()?.and(0xFF)) ?: return Result.NODE_DEAD to "socks bnd addr len missing"
                     else -> return Result.NODE_DEAD to "socks bnd atyp 0x${reply[3].toInt().and(0xFF).toString(16)}"
                 }
-                readExactly(input, addressLength + 2) ?: return Result.NODE_DEAD to "socks bnd addr truncated"
+                readExactly(socksIn, addressLength + 2) ?: return Result.NODE_DEAD to "socks bnd addr truncated"
 
+                // The exchange is TLS on 443 from here — same path the tunnel's
+                // real traffic rides. The SSLSocket inherits the raw socket's
+                // SO_TIMEOUT, so the handshake is inside the probe budget.
+                val tls: SSLSocket
+                try {
+                    val ssl = SSLContext.getDefault().socketFactory
+                        .createSocket(socket, host, port, true) as SSLSocket
+                    val params = ssl.sslParameters
+                    params.serverNames = listOf<SNIHostName>(SNIHostName(host))
+                    ssl.sslParameters = params
+                    ssl.startHandshake()
+                    tls = ssl
+                } catch (e: java.net.SocketTimeoutException) {
+                    // The budget died mid-handshake: the tunnel is stalling, not
+                    // the far side — an endpoint that answers nothing at all would
+                    // have burned the whole budget too. Same verdict a read timeout
+                    // gets below.
+                    return Result.NODE_DEAD to "tls handshake timeout after ${timeoutMs}ms"
+                } catch (e: Exception) {
+                    // The SOCKS half answered, so the node is alive; a broken TLS
+                    // exchange names this target-through-this-exit. Try the next
+                    // target rather than writing the node off on one bad site.
+                    return Result.ENDPOINT_BAD to "tls handshake failed with $host: ${e.javaClass.simpleName}"
+                }
+
+                val output = tls.outputStream
+                val input = tls.inputStream
                 try { sendRequest(output, host, path) }
                 catch (_: Exception) { return Result.NODE_DEAD to "http request write failed" }
                 val statusLine = readStatusLine(input) ?: return Result.ENDPOINT_BAD to "no http status from $host"
