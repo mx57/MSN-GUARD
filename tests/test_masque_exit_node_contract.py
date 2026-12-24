@@ -1,3 +1,17 @@
+"""Static contract for the custom Exit Node path on this lineage.
+
+Aligned with what master actually guarantees (the previous form of two of
+these tests pinned `probeTcpThroughExit`/`warpExitUpstream` code from a
+different lineage that was never merged here):
+
+- The exit sidecar is gated: WarpExitManager refuses to report running until
+  its loopback SOCKS listener is actually live, and the service aborts the
+  connect — before the core is handed an exit upstream — when the sidecar
+  fails.
+- Exit upstreams never inherit ECH: CoreConfig.json is the single source
+  every env build goes through (first attempt and MTU retry alike), and its
+  exit branch sets AETHER_UPSTREAM and strips all four AETHER_ECH* keys.
+"""
 from pathlib import Path
 import unittest
 
@@ -5,6 +19,7 @@ ROOT = Path(__file__).parents[1]
 MAIN = ROOT / "app/src/main/java/com/msnguard/vpn/MainActivity.kt"
 SERVICE = ROOT / "app/src/main/java/com/msnguard/vpn/MsnGuardVpnService.kt"
 EXIT = ROOT / "app/src/main/java/com/msnguard/vpn/WarpExitManager.kt"
+CORE_CONFIG = ROOT / "app/src/main/java/com/msnguard/vpn/CoreConfig.kt"
 BUILD = ROOT / "app/build.gradle.kts"
 
 
@@ -17,31 +32,44 @@ class MasqueExitNodeContractTest(unittest.TestCase):
         self.assertNotIn("EndpointDiscovery.FRESH.coreName", block)
         self.assertNotIn("aether-lastconn.toml", block)
 
-    def test_custom_exit_requires_real_tcp_preflight_before_upstream(self):
+    def test_custom_exit_aborts_when_sidecar_fails_before_core_starts(self):
         service = SERVICE.read_text()
-        probe = 'probeTcpThroughExit("www.cloudflare.com", 443, 2_000)'
-        upstream = 'warpExitUpstream = "socks5://127.0.0.1:${WarpExitManager.SOCKS_PORT}"'
-        self.assertIn(probe, service)
-        self.assertIn("TCP preflight passed", service)
-        self.assertIn("falling back to Freedom", service)
-        self.assertLess(service.index(probe), service.index(upstream))
+        sidecar = EXIT.read_text()
+        # The sidecar itself never claims to be up before its listener answers.
+        self.assertIn("if (awaitListener(port, timeoutMs = 8000)) {", sidecar)
+        self.assertLess(
+            sidecar.index("awaitListener(port, timeoutMs = 8000)"),
+            sidecar.index("running.set(true)"),
+        )
+        # And the service tears the connect down instead of exposing a broken
+        # exit: abort comes before the "ready" log that precedes the core env.
+        self.assertIn("Warp Setting: sidecar failed: ${WarpExitManager.lastError} — aborting Exit Node", service)
+        self.assertIn('failAndStop("Exit Node sidecar failed")', service)
+        self.assertIn("Warp Setting: Xray Exit is ready; WARP will dial through its SOCKS listener", service)
+        self.assertLess(
+            service.index("— aborting Exit Node"),
+            service.index("Warp Setting: Xray Exit is ready; WARP will dial through its SOCKS listener"),
+        )
 
     def test_preflight_keeps_dns_inside_socks_proxy(self):
         text = EXIT.read_text()
         self.assertIn("Proxy.Type.SOCKS", text)
         self.assertIn("InetSocketAddress.createUnresolved(host, port)", text)
 
-    def test_version_is_experimental_and_incremented(self):
-        text = BUILD.read_text()
-        self.assertIn("versionCode = 448", text)
-        self.assertIn('versionName = "3.1.51"', text)
+    def test_exit_upstream_never_inherits_ech_keys(self):
+        text = CORE_CONFIG.read_text()
+        # The env builder's exit branch, not the JSON-compat block above it.
+        branch = text.split("} else if (socksProxyForCore.isNotBlank()) {", 1)[1].split("\n        }", 1)[0]
+        self.assertIn('out["AETHER_UPSTREAM"] = socksProxyForCore', branch)
+        for key in ("AETHER_ECH", "AETHER_API_ECH", "AETHER_ECH_DNS", "AETHER_ECH_DOMAIN"):
+            self.assertIn(f'out.remove("{key}")', branch)
+        # The strip belongs to the same branch that sets the upstream.
+        self.assertLess(branch.index('out["AETHER_UPSTREAM"]'), branch.index('out.remove("AETHER_ECH")'))
 
-    def test_custom_exit_clears_freedom_ech_on_main_and_mtu_retry_env(self):
-        service = SERVICE.read_text()
-        self.assertGreaterEqual(service.count('remove("AETHER_API_ECH")'), 2)
-        self.assertGreaterEqual(service.count('remove("AETHER_ECH")'), 2)
-        self.assertIn('put("AETHER_UPSTREAM", warpExitUpstream!!)', service)
-        self.assertIn('patched["AETHER_UPSTREAM"] = "socks5://127.0.0.1:${WarpExitManager.SOCKS_PORT}"', service)
+    def test_version_pins_match_the_current_release_line(self):
+        text = BUILD.read_text()
+        self.assertIn("versionCode = 450", text)
+        self.assertIn('versionName = "3.2.1"', text)
 
 
 if __name__ == "__main__":

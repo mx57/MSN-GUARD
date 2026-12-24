@@ -11,9 +11,18 @@ CORE = (ROOT / "core/aether/src/lib.rs").read_text()
 
 
 class WarpUiContract(unittest.TestCase):
-    def test_masque_first_connect_budget_is_80_seconds(self):
+    def test_masque_first_connect_budget_is_300_seconds(self):
         budget = UI.split("private fun autoScanBudgetMs(protocol: Protocol)", 1)[1].split("\n    }", 1)[0]
-        self.assertIn("Protocol.MASQUE -> if (CoreConfig.mimArmed(this)) 75_000L else 80_000L", budget)
+        # 300s is deliberate: enable_warp alone burns ~109s before the balanced
+        # H2/IPv4 gateway scan even starts (8e221d4e, 7dbb5707). The arm is
+        # currently `if (mimArmed) 300_000L else 300_000L` — a collapse to a
+        # single number is tracked as WIP in TODO.md; when it lands, this pin
+        # simplifies with it.
+        self.assertIn(
+            "Protocol.MASQUE -> if (CoreConfig.mimArmed(this)) 300_000L else 300_000L",
+            budget,
+        )
+        self.assertNotIn("75_000L else 80_000L", budget)
         self.assertIn("autoScanBudgetMs(AUTO_SCAN_LADDER[rung])", UI)
 
     def test_vault_reflects_identity_created_on_home_screen(self):
