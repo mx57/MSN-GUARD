@@ -379,3 +379,57 @@ msn-guard-mirror-signing.zip — see the session log above.
 - Foreground service stability / auto-reconnect after network change —
   auto-reconnect exists (NetworkCallback → immediate retry, backoff reset);
   foreground stability needs on-device measurement. Keep as idea.
+
+## Capability review — warpscout-android (2026-12-24, owner question, analysis only)
+
+Owner asked in chat: can the functionality of
+https://github.com/openwarpkit/warpscout-android be added here? Both
+codebases read (the Go CLI vernette/warpscout plus its Android wrapper).
+Verdict: most of it already exists on master, natively — take the missing
+search loops, not the app.
+
+Already covered, do not rebuild: WARP account register/refresh/team/
+Zero Trust with ECH and refusal handling (core/aether/src/account.rs)
+goes past warpscout's `register`; endpoint-subnet scanning with five
+modes, port waves, v6 priority and cooldown exclusions (wg_prober.rs)
+covers warpscout's `scan`; WireGuard handshake obfuscation — junk
+packets, fake I1-I5 packets, six profiles including gfw/firewall
+(aethernoize.rs) — fills AmneziaWG's role; in-tunnel verification that
+weeds out torn-down endpoints (tunnelping.rs, Ironclad scan mode) is
+warpscout's `-P`; exit country+colo trace with allow/deny policy and a
+post-connect watch (exitloc.rs) is warpscout's NODE/SEEN AS columns. Do
+NOT bundle the Go core (gomobile): duplicate WG/MASQUE stacks, the Go
+runtime in every APK, foreign sockets needing protect() plumbing —
+against the low-dependency invariant.
+
+Gaps worth taking, native Rust, in value order (each = feature branch +
+.hermes plan + contract tests):
+
+1. find-junk analog — auto-search AetherNoize parameters that pass this
+   carrier's DPI: walk a ladder of profiles and generated param
+   variants, verify the handshake, probe a few seconds inside the
+   tunnel, remember the winner per network the way CHAIN_OUTER_LADDER
+   remembers its rung. Biggest piece; serves the hard-network scenario
+   directly — today a DPI signature update that kills all six
+   hand-tuned profiles leaves nothing left to try.
+2. find-sni analog — a candidate-SNI search loop for MASQUE over the
+   existing AETHER_MASQUE_SNI knob; the candidate list belongs in
+   remote/policy.json so live installs receive it (~6h rollout) — a
+   policy schema extension, so follow remote/README.md validation
+   formats and limits.
+3. Label scan candidates with their exit colo during the scan (exitloc
+   trace inside the probe) and add an exclude-colo filter, so a bad
+   colo drops out of the scan instead of failing settle() after the
+   full connect.
+4. Speed phase for scan finalists — rank by measured download Mbps, not
+   only by RTT.
+5. New AetherNoize I1 shapes mimicking a QUIC Initial, DNS, SIP and
+   STUN packet (warpscout's -gen-i1 profiles) — small CPS-tag additions
+   to aethernoize.rs.
+
+Not worth taking: config export (a client, not a generator), the SOCKS
+test server (violates the no-external-SOCKS invariant), `register`, the
+WARP-in-WARP scan (niche), the Telegram check (ShardProbe already
+validates). References: vernette/warpscout and
+openwarpkit/warpscout-android, both MIT — borrowing code is allowed with
+attribution, but the idiomatic route here is native Rust.
