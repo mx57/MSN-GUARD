@@ -92,8 +92,8 @@ android {
         }
         resources {
             // Netty jars each ship META-INF/INDEX.LIST + version properties +
-            // license notices — ten identical entries once every module is on the
-            // classpath, which mergeReleaseJavaResource refuses outright
+            // license notices — ten identical entries once every module is on
+            // the classpath, which mergeReleaseJavaResource refuses outright
             // (FoXy transport bring-in, only these resource names).
             pickFirsts += setOf(
                 "META-INF/INDEX.LIST",
