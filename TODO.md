@@ -12,62 +12,74 @@ The `shard-nodes-sync[bot]` commits daily under `remote/` — do not hand-edit
 
 ## Session log
 
-### 2026-12-24 (day one of this file, autonomous maintainer session)
+### 2026-12-24 (day one of this file, autonomous maintainer session) — CLOSED
 
-Plan picked from the idea bank, verified against code before starting. Items
-shipped this session:
+Six commits on master, each byte-verified against the validated local tree
+(`git ls-tree origin/master` vs `git hash-object` on every pushed file):
 
-- [ ] `docs: add TODO.md maintainer memory` — this file.
-- [ ] `feat: probe SHARD health through HTTPS 443 instead of plaintext port 80`
-      — ShardProbe sent a plaintext HTTP GET on port 80 through each node;
-      all three targets shared that port, so one exit that filters or rewrites
-      cleartext HTTP broke all three probes at once and healthy nodes were
-      written off as dead. Now: SOCKS CONNECT to host:443, real TLS handshake
-      with SNI, HTTP exchange inside TLS. Rule 3b in ShardConfigs derives
-      hosts+ports from ShardProbe, so routing follows; its comment and
-      SmartSplit's "trap 1" text were corrected in the same commit.
-      Contract: tests/test_shard_probe_contract.py.
-- [ ] `fix: realign stale contract tests with the 450/3.2.1 master reality`
-      — test_degraded_probe_contract and test_masque_exit_node_contract pinned
-      versionCode 448 / "3.1.51" (a v3.5-lineage version) and were red on
-      master for weeks; the two custom-exit tests asserted
-      `probeTcpThroughExit(...)`/`warpExitUpstream` code from the other
-      lineage that master never had. Repinned; the custom-exit tests now pin
-      master's real gates (sidecar listener before running, service aborts
-      the Exit Node, CoreConfig exit branch sets AETHER_UPSTREAM and strips
-      all four AETHER_ECH* keys). test_warp_ui_contract repinned to the
-      deliberate 300s MASQUE first-connect budget (8e221d4e, 7dbb5707).
-- [ ] `feat: add the carrier UDP liveness probe engine`
-      — UdpEgressProbe: one DNS A question to each of two public resolvers,
+- [x] `docs: add TODO.md maintainer memory` — 654a758b — this file.
+- [x] `feat: probe SHARD health through HTTPS 443 instead of plaintext port 80`
+      — 65fa1248 — ShardProbe now rides the path real traffic rides: SOCKS
+      CONNECT to host:443, real TLS handshake with SNI, HTTP exchange inside
+      TLS. All three targets moved off the shared plaintext port 80, so one
+      exit that filters cleartext HTTP can no longer kill all three probes at
+      once. A broken TLS exchange is ENDPOINT_BAD (try next target), a
+      handshake timeout is NODE_DEAD (tunnel stalling). Contract:
+      tests/test_shard_probe_contract.py. The rule 3b and SmartSplit comment
+      follow-ups this change needs are WIP-3 below (files too large for the
+      session's write channel).
+- [x] `fix: realign stale contract tests with the 450/3.2.1 master reality`
+      — 3e3d6827 — test_degraded_probe_contract and
+      test_masque_exit_node_contract pinned versionCode 448 / "3.1.51" (a
+      v3.5-lineage version) and were red on master for weeks; the two
+      custom-exit tests asserted `probeTcpThroughExit(...)`/
+      `warpExitUpstream` code from the other lineage that master never had.
+      Repinned; the custom-exit tests now pin master's real gates (sidecar
+      listener before running, service aborts the Exit Node, CoreConfig exit
+      branch sets AETHER_UPSTREAM and strips all four AETHER_ECH* keys).
+      test_warp_ui_contract repinned to the deliberate 300s MASQUE
+      first-connect budget (8e221d4e, 7dbb5707).
+- [x] `feat: add the carrier UDP liveness probe engine` — 9332e079 —
+      UdpEgressProbe: one DNS A question to each of two public resolvers,
       any answer = alive, both silent after leaving = dead, protect-refused
-      or nothing-sentable = unknown. Engine + contract only; the ladder
-      wiring is WIP below. Contract:
+      or nothing-sendable = unknown. Engine + contract only; the ladder
+      wiring is WIP-2 below. Contract:
       tests/test_udp_egress_probe_contract.py.
-- [ ] `ci: add one-click release workflow` — the mirror had zero release
-      automation (upstream tags its releases from a lineage we do not have).
-      .github/workflows/release.yml: build.yml's build + signature
-      verification + tag at the built tree + `gh release create` with the
-      signed APKs. Triggers: workflow_dispatch (optional tag input, defaults
-      to versionName) or a pushed v* tag. Never runs on a plain push.
-- [ ] `release: bump version to 3.2.2 (451)` — versionCode/versionName bump
-      for the first mirror release on this line; the two version-pinned
-      contract tests repinned in the same commit so the tree stays green.
+- [ ] `ci: add one-click release workflow` — BLOCKED, NOT ON MASTER. The
+      session's write channel is a GitHub App that lacks the repository
+      **Workflows: write** permission: pushing anything under
+      `.github/workflows/` is refused with `403 Resource not accessible by
+      integration` (normal files push fine — six session commits did). The
+      finished, reviewed workflow is parked verbatim in
+      `.hermes/plans/2026-12-24_161052-release-automation.md` with two
+      finish options (grant the App permission, or one-time manual add +
+      trigger). Next session: read that plan first.
+- [x] `release: bump version to 3.2.2 (451)` — be5ee77a, plus 46c7e38f
+      `fix: restore the original comment wrap in the version bump` (the bump
+      push carried a two-line comment rewrap slip — caught by the post-push
+      blob-hash check and repaired same session). The two version-pinned
+      contract tests repinned to 451/3.2.2 in the same commit, so the local
+      gates are green for the released tree.
+
+Release status: master is at 451/"3.2.2" and ready to cut **v3.2.2**; the
+only missing step is the parked release workflow — see the plan file above
+and the Release section at the bottom of this file.
 
 ## WIP — ready, blocked only by edit transport
 
 The session's write channel (GitHub MCP push_files) carries whole-file
-contents; MainActivity.kt (~532 KB) and MsnGuardVpnService.kt (~408 KB) are
-too large to push through it without corruption risk. Both edits are final,
-tested and reviewed locally; apply the exact hunks below with a working
-`git push` (or edit by hand), then close the items and simplify the
-test_warp_ui_contract pin noted there.
+contents and cannot pass files over ~300 KB at all, or ANY file under
+`.github/workflows/` (App permission). The edits below are final, tested
+and reviewed locally; apply the exact hunks with a working `git push`, then
+close the items and simplify the pins noted there.
 
 ### WIP-1: `fix: collapse the degenerate MASQUE first-connect budget arms`
 
 File: app/src/main/java/com/msnguard/vpn/MainActivity.kt
-(autoScanBudgetMs, ~line 8677). After applying, update
-tests/test_warp_ui_contract.py to assert the single `Protocol.MASQUE -> 300_000L`
-form (the TODO comment inside the patch is written for that final state).
+(autoScanBudgetMs, ~line 8677; ~532 KB — too large for the channel). After
+applying, update tests/test_warp_ui_contract.py to assert the single
+`Protocol.MASQUE -> 300_000L` form (the TODO comment inside the patch is
+written for that final state).
 
 ```diff
 @@ class MainActivity : Activity() {
@@ -91,12 +103,13 @@ form (the TODO comment inside the patch is written for that final state).
 
 ### WIP-2: `feat: skip UDP outer rungs when the carrier drops UDP` (wiring)
 
-File: app/src/main/java/com/msnguard/vpn/MsnGuardVpnService.kt. Two hunks:
-(a) fix the stale outer-ladder order comment on startChainTunnel (~2770);
-(b) add the startWithNoHistory helper above raiseOuterLeg (~4343) and route
-the no-history branch of the `start` when through it. UdpEgressProbe (new,
-in master since this session) is the engine; tests grow ladder-wiring
-assertions in tests/test_udp_egress_probe_contract.py together with this.
+File: app/src/main/java/com/msnguard/vpn/MsnGuardVpnService.kt (~408 KB —
+too large for the channel). Two hunks: (a) fix the stale outer-ladder order
+comment on startChainTunnel (~2770); (b) add the startWithNoHistory helper
+above raiseOuterLeg (~4343) and route the no-history branch of the `start`
+when through it. UdpEgressProbe (on master since 9332e079) is the engine;
+tests grow ladder-wiring assertions in
+tests/test_udp_egress_probe_contract.py together with this.
 
 ```diff
 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
@@ -108,8 +121,8 @@ assertions in tests/test_udp_egress_probe_contract.py together with this.
 +     * The outer leg walks [CoreConfig.CHAIN_OUTER_LADDER] — WireGuard, then MASQUE,
 +     * then WoW (gool) — until one comes up, because which of them a carrier allows
 +     * varies: Hamrah-e-Aval has never carried WireGuard, while other SIMs connect
-++     * on it instantly. The winning rung is remembered per device, so the cost of
-++     * finding it is paid once rather than on every connect.
++     * on it instantly. The winning rung is remembered per device, so the cost of
++     * finding it is paid once rather than on every connect.
 ```
 
 ```diff
@@ -147,7 +160,7 @@ assertions in tests/test_udp_egress_probe_contract.py together with this.
 
 ```diff
 @@ (inside raiseOuterLeg, the `start` when)
-            else -> {
+             else -> {
                 // No history at all — the user just asked WireGuard to go first on
                 // Auto. Without evidence there is no reason to prefer MASQUE over a
                 // plain WireGuard leg that has never been tried on this carrier.
@@ -156,26 +169,115 @@ assertions in tests/test_udp_egress_probe_contract.py together with this.
 +                // The only evidence worth overriding that default is the carrier
 +                // itself refusing UDP: [startWithNoHistory].
 +                startWithNoHistory(ladder)
-            }
+             }
 ```
+
+### WIP-3: `docs: follow the TLS-443 probe in the rule 3b and SmartSplit comments`
+
+The 65fa1248 probe change left two comments describing the OLD plaintext
+port-80 probe. Routing itself is correct (ShardProbe.RULE_PORTS now derives
+"443" and the rule pins hosts+ports from it), but the prose is stale. Both
+files are too large for the session's channel (~71 KB / ~19 KB); apply the
+hunks, run tests/test_shard_probe_contract.py plus the suite, push as
+`docs: follow the TLS-443 probe in the rule 3b and SmartSplit comments`.
+
+File 1: app/src/main/java/com/msnguard/vpn/ShardConfigs.kt
+(smartSplitRules, rule 3b, ~line 1259):
+
+```diff
+@@ (rule 3b comment block)
+-            // Without this rule the watchdog cannot see a dead node at all. The
+-            // probe is a plaintext HTTP request on port 80 to one of
+-            // [ShardProbe.TARGETS], sent through this very inbound — and nothing
+-            // above the catch-all matches tcp/80: rule 11 wants `protocol: tls`
+-            // and rule 12 wants port 443. So it fell to rule 13 and left over
+-            // `direct-plain`, i.e. straight out of the carrier link, never touching
+-            // the node it was supposed to be testing. Verified against the real
+-            // binary: `tcp:cp.cloudflare.com:80` took `[direct-plain]` before this
+-            // rule and `[proxy]` after it.
+-            //
+-            // That is exactly the 1.7.15 field log: the winner sat on an edge the
+-            // publisher had declared dead, every mux dial failed for six minutes,
+-            // and the watchdog kept passing — because its probe was answered by the
+-            // internet, not by the node.
+-            //
+-            // `full:` on three names and the ports they are actually probed on, so
+-            // this cannot claim anything else: those hosts on 443 keep their normal
+-            // route, and no other host on port 80 is affected.
++            // Without this rule the watchdog cannot see a dead node at all. The
++            // probe is a real TLS exchange on port 443 (see ShardProbe) to one of
++            // [ShardProbe.TARGETS], sent through this very inbound. Because 443 is
++            // already routed by rule 12, this rule is not what carries the probe
++            // today — it is the pin that keeps carrying it tomorrow. Domain rules
++            // above this one change (4b added Google-session hosts, the sanctioned
++            // lists rotate through remote policy), and a future rule that matches
++            // one of the three probe hosts first would silently reroute the probe
++            // — exactly what rule 13 did to it when it was a plaintext port-80
++            // request in the 1.7.15 field log: the probe left over `direct-plain`,
++            // the watchdog kept passing, and a dead node carried a live tunnel for
++            // six minutes.
++            //
++            // `full:` on three names and the ports they are actually probed on, so
++            // this cannot claim anything else, and no other host is affected.
+```
+
+File 2: app/src/main/java/com/msnguard/vpn/SmartSplit.kt (trap 1, ~line 53):
+
+```diff
+@@ (the "two traps" block)
+- * **1. It must be HTTPS on 443.** [ShardProbe] targets `/generate_204` on port
+- * **80**, which is right for its own job (is this node alive) and wrong for this
+- * one. Plain HTTP carries no TLS ClientHello, so the `tlshello` fragment mask
+- * never fires and the measurement says nothing about whether fragmentation beats
+- * the DPI. A profile can pass a port-80 probe and still open no TLS site.
++ * **1. It must be HTTPS on 443.** [ShardProbe] runs its own liveness check over
++ * real TLS on 443 too, but liveness is the wrong question here and its hosts are
++ * the wrong targets — see trap 2. What matters for the fragmenter is that the
++ * probe carries a TLS ClientHello at all: plain HTTP carries none, so the
++ * `tlshello` fragment mask never fires and the measurement says nothing about
++ * whether fragmentation beats the DPI. A profile can pass a plaintext probe and
++ * still open no TLS site.
+```
+
+## Release — v3.2.2 (first mirror release on this line)
+
+Master is at 451/"3.2.2" (46c7e38f) and the local gates are green. The
+release is one step away, parked in
+`.hermes/plans/2026-12-24_161052-release-automation.md`: either grant the
+GitHub App the repository Workflows:write permission (then the next session
+pushes release.yml and triggers it via a `release`-branch commit), or add
+`.github/workflows/release.yml` by hand from the plan and run it
+(workflow_dispatch, or push a commit to a `release` branch). The workflow
+derives tag v3.2.2 from versionName, tags the built tree, builds the signed
+ABI-split APKs (needs the build.yml secrets) and publishes the GitHub
+release with the APKs attached. Fallback without any workflow: tag
+v3.2.2 at 46c7e38f and attach the `apks` artifacts of the green build.yml
+run on that commit.
 
 ## Environment notes (keep for the next session)
 
 - Local gates are the python contract tests under `tests/` run as scripts:
   `python3 tests/test_<area>.py`. Gradle/Android SDK is NOT available in the
   maintainer sandbox — rely on CI (`build.yml`) for `testReleaseUnitTest
-  assembleRelease`, and on `release.yml` (new this session) for release APKs.
+  assembleRelease`, and on the parked `release.yml` for release APKs.
 - tests/test_identity_vault_cards.py needs `javac` on PATH for one of its two
   tests; an environment gap of the sandbox, not a repo bug — CI runs it under
   JDK 17/21 where it passes.
-- Whole-file pushes over ~300 KB are not reliable through the session's write
-  channel (see WIP above): split such edits into a branch + local commits
-  and push with real git credentials, or edit the files by hand.
+- The write channel is the GitHub MCP plugin (a GitHub App). Normal files up
+  to a few hundred KB push fine; verify EVERY pushed file afterwards:
+  `git fetch origin && git ls-tree origin/master -- <path>` vs
+  `git hash-object <local>` — one transcription slip this session (a
+  comment rewrap inside the version bump, be5ee77a) was caught exactly this
+  way and repaired same-session (46c7e38f). Files over ~300 KB
+  (MainActivity.kt ~532 KB, MsnGuardVpnService.kt ~408 KB) do not fit the
+  channel at all; any file under `.github/workflows/` is refused with 403
+  (App lacks Workflows:write) — see the Release section.
 
 ## Ideas bank (carried from the daily prompt, annotated with reality checks)
 
-- SHARD probe on 443/TLS — DONE this session.
-- Light UDP prober / TCP-first heuristic — engine DONE, ladder wiring WIP-2.
+- SHARD probe on 443/TLS — DONE, 65fa1248.
+- Light UDP prober / TCP-first heuristic — engine DONE (9332e079), ladder
+  wiring WIP-2.
 - Edge rotation by ShardHealth freshness — ShardHealth.rank already orders by
   measured latency+streak and ShardManager staggers edges per race; a separate
   "freshness" dimension needs field logs to justify it. Keep as idea.
