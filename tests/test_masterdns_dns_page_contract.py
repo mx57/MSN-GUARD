@@ -988,7 +988,7 @@ class ExitLineRetries(unittest.TestCase):
     # -- (a) the address itself, which MasterDNS never measures in the core --
 
     def callback(self):
-        seg = UI[UI.index("val (ip, country) = result.getOrElse'):]
+        seg = UI[UI.index("val (ip, country) = result.getOrElse"):]
         # Past the teardown-retry block above: it paints its own card and would
         # otherwise be the first `exitNodeCard.render(` in this slice.
         seg = seg[seg.index("ipRetryAttempt = 0"):]
