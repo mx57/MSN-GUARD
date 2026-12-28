@@ -1,5 +1,17 @@
-"#!/usr/bin/env python3
-\"\"\"Contract: the DNS page repair (3.4.39) and its blast radius.\n\nTwo kinds of check live here:\n\n* Behaviour. The dropdown defect was an off-by-list bug — the right row was\n  visible but position 0 was stored — so grepping for `showDropDown()` would\n  prove nothing. The filter and the pick resolution are modelled below and the\n  stored value is compared with the label on screen, exactly as the user would.\n* Structure. Card radius, icon halo, bar geometry and the add menu are pinned\n  so a later edit cannot quietly bring them back.\n\nRun: python3 tests/test_masterdns_dns_page_contract.py\n\"\"\"
+#!/usr/bin/env python3
+"""Contract: the DNS page repair (3.4.39) and its blast radius.
+
+Two kinds of check live here:
+
+* Behaviour. The dropdown defect was an off-by-list bug — the right row was
+  visible but position 0 was stored — so grepping for `showDropDown()` would
+  prove nothing. The filter and the pick resolution are modelled below and the
+  stored value is compared with the label on screen, exactly as the user would.
+* Structure. Card radius, icon halo, bar geometry and the add menu are pinned
+  so a later edit cannot quietly bring them back.
+
+Run: python3 tests/test_masterdns_dns_page_contract.py
+"""
 import pathlib
 import re
 import unittest
