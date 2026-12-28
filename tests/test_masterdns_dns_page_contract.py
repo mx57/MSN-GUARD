@@ -282,7 +282,7 @@ class EveryFieldReachesTheEngine(unittest.TestCase):
         self.assertNotIn('if (config.fastMode && hasFreshResolverCache(root)) "logs"', ENGINE)
         # 3.4.82: dynamic again — logs on a fresh cache, resolvers otherwise.
         self.assertIn("attempt(firstMode, whatFor(firstMode))", ENGINE)
-        self.assertIn(r'appendLine(\"STARTUP_MODE = \"$startupMode\"")', ENGINE)
+        self.assertIn(r'appendLine("STARTUP_MODE = \"$startupMode\"")', ENGINE)
 
     def test_resolvers_land_in_the_file_the_engine_reads(self):
         self.assertIn('File(runDir, "client_resolvers.txt")', ENGINE)
@@ -988,7 +988,7 @@ class ExitLineRetries(unittest.TestCase):
     # -- (a) the address itself, which MasterDNS never measures in the core --
 
     def callback(self):
-        seg = UI[UI.index("val (ip, country) = result.getOrElse"):]
+        seg = UI[UI.index("val (ip, country) = result.getOrElse'):]
         # Past the teardown-retry block above: it paints its own card and would
         # otherwise be the first `exitNodeCard.render(` in this slice.
         seg = seg[seg.index("ipRetryAttempt = 0"):]
