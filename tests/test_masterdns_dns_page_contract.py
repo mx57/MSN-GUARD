@@ -1,17 +1,5 @@
-#!/usr/bin/env python3
-"""Contract: the DNS page repair (3.4.39) and its blast radius.
-
-Two kinds of check live here:
-
-* Behaviour. The dropdown defect was an off-by-list bug — the right row was
-  visible but position 0 was stored — so grepping for `showDropDown()` would
-  prove nothing. The filter and the pick resolution are modelled below and the
-  stored value is compared with the label on screen, exactly as the user would.
-* Structure. Card radius, icon halo, bar geometry and the add menu are pinned
-  so a later edit cannot quietly bring them back.
-
-Run: python3 tests/test_masterdns_dns_page_contract.py
-"""
+"#!/usr/bin/env python3
+\"\"\"Contract: the DNS page repair (3.4.39) and its blast radius.\n\nTwo kinds of check live here:\n\n* Behaviour. The dropdown defect was an off-by-list bug — the right row was\n  visible but position 0 was stored — so grepping for `showDropDown()` would\n  prove nothing. The filter and the pick resolution are modelled below and the\n  stored value is compared with the label on screen, exactly as the user would.\n* Structure. Card radius, icon halo, bar geometry and the add menu are pinned\n  so a later edit cannot quietly bring them back.\n\nRun: python3 tests/test_masterdns_dns_page_contract.py\n\"\"\"
 import pathlib
 import re
 import unittest
@@ -282,7 +270,7 @@ class EveryFieldReachesTheEngine(unittest.TestCase):
         self.assertNotIn('if (config.fastMode && hasFreshResolverCache(root)) "logs"', ENGINE)
         # 3.4.82: dynamic again — logs on a fresh cache, resolvers otherwise.
         self.assertIn("attempt(firstMode, whatFor(firstMode))", ENGINE)
-        self.assertIn(r'appendLine("STARTUP_MODE = \"$startupMode\"")', ENGINE)
+        self.assertIn(r'appendLine(\"STARTUP_MODE = \\\"$startupMode\\\"\")', ENGINE)
 
     def test_resolvers_land_in_the_file_the_engine_reads(self):
         self.assertIn('File(runDir, "client_resolvers.txt")', ENGINE)
@@ -474,7 +462,8 @@ class OneWayBar(unittest.TestCase):
         self.assertIn("visualState == OrbitDialView.State.CONNECTED ||", r)
         self.assertIn("visualState == OrbitDialView.State.DEGRADED", r)
         self.assertIn(
-            "sessionConnected -> BarRow(Strings.t(\"Connected\")", r)
+            "sessionConnected -> BarRow(Strings.t(\"Connected\")", r
+        )
         # Neither derivation may read the shared state on its own.
         self.assertNotIn("val isConnected = dnsRunning && !verifyInFlight", r)
         self.assertNotIn(
@@ -902,9 +891,27 @@ class ExitLine(unittest.TestCase):
         self.assertNotIn("info.text =", probe)
 
     def test_main_exit_card_is_untouched(self):
-        # The repaint hooks are additive: the card render calls are unchanged.
-        self.assertIn('exitNodeCard.render(ip, country.takeIf { it.isNotBlank() }, isTunnelActive())', UI)
-        self.assertIn('exitNodeCard.render(\n                coreExitIp,', UI)
+        # The repaint hooks are additive. v3.5.1 (mirror): every repaint goes
+        # through one wrapper that attaches the city/ISP/ASN detail resolved
+        # for this exact address; the card itself still receives the shared
+        # pair (blank country → null), so the contract is on the wrapper.
+        self.assertIn('private fun renderExitCard(ip: String, country: String, tunnelled: Boolean)', UI)
+        wrapper = UI[UI.index('private fun renderExitCard('):UI.index('private fun armCountryRetry(')]
+        self.assertIn('exitNodeCard.render(', wrapper)
+        self.assertIn('address = ip', wrapper)
+        self.assertIn('countryCode = country.takeIf { it.isNotBlank() }', wrapper)
+        self.assertIn('tunnelled = tunnelled', wrapper)
+        # The HTTP path repaints with the shared pair, as before.
+        self.assertIn('renderExitCard(ip, coreExitCountry.takeIf { it.isNotBlank() } ?: country, isTunnelActive())', UI)
+        # No caller paints the card around the wrapper; the three direct calls
+        # carry no address at all (measuring / torn down / waiting for teardown).
+        at = [i for i in range(len(UI)) if UI.startswith("exitNodeCard.render(", i)]
+        self.assertEqual(len(at), 4, at)
+        for i in at:
+            after = UI[i + len("exitNodeCard.render("):].lstrip()
+            if UI.rfind("private fun renderExitCard(", 0, i) == UI.rfind("private fun ", 0, i):
+                continue  # the wrapper itself
+            self.assertTrue(after.startswith('""'), after[:40])
 
 
 class ExitLineRetries(unittest.TestCase):
@@ -926,8 +933,12 @@ class ExitLineRetries(unittest.TestCase):
 
     def test_failed_lookup_is_retried(self):
         body = UI[UI.index("private fun resolveExitCountry("):]
-        body = body[:body.index("private fun fetchCountryFor(") if "private fun fetchCountryFor(" in body else 2600]
-        self.assertIn("if (country.isNullOrBlank() || !IpFormatter.isRealCountry(country))", body)
+        body = body[:body.index("// The four main-screen selector rows")]
+        # v3.5.1 (mirror): the real-country filter moved onto the parsed answer
+        # (the lookup returns a rich ExitInfo now); the empty branch is what
+        # arms the retry.
+        self.assertIn("val country = info?.country?.takeIf { IpFormatter.isRealCountry(it) }", body)
+        self.assertIn("if (info == null || country.isNullOrBlank())", body)
         self.assertIn("armCountryRetry()", body)
         # The bound itself moved into the one helper both failure modes share,
         # so it is asserted where it now lives — still exactly 4, still spacing.
@@ -947,8 +958,12 @@ class ExitLineRetries(unittest.TestCase):
 
     def test_rebroadcast_of_the_same_ip_keeps_the_country(self):
         rx = UI[UI.index("intent.getStringExtra(MsnGuardVpnService.EXTRA_EXIT_IP)"):]
-        rx = rx[:1200]
-        self.assertIn("if (ip != coreExitIp) coreExitCountry = \"\"", rx)
+        rx = rx[:1400]
+        # v3.5.1 (mirror): the guard clears the whole detail set (the country
+        # and the city/ISP/ASN bound to it) — still only for a different
+        # address, and still before the new address is stored.
+        self.assertIn("if (ip != coreExitIp) {\n                        coreExitCountry = \"\"", rx)
+        self.assertLess(rx.index("if (ip != coreExitIp)"), rx.index("coreExitIp = ip"))
         # The old unconditional clear is gone.
         self.assertNotIn("coreExitIp = ip\n                    coreExitCountry = \"\"", rx)
 
@@ -974,7 +989,7 @@ class ExitLineRetries(unittest.TestCase):
         # Before the repaint, so the bar renders the new pair on the same frame.
         self.assertLess(
             cb.index("coreExitIp = ip"),
-            cb.index("exitNodeCard.render("),
+            cb.index("renderExitCard("),
             "store before repaint",
         )
         self.assertLess(cb.index("coreExitIp = ip"), cb.index("renderMasterDnsBar()"))
@@ -1007,7 +1022,7 @@ class ExitLineRetries(unittest.TestCase):
 
     def test_cancelled_lookup_is_retried_too(self):
         body = UI[UI.index("private fun resolveExitCountry("):]
-        body = body[:body.index("private fun fetchCountryFor(")]
+        body = body[:body.index("// The four main-screen selector rows")]
         # The cancelled arm is no longer a bare return.
         self.assertIn("if (!exitLookupAllowed) {", body)
         cancelled = body[body.index("if (!exitLookupAllowed) {"):body.index("// A newer measurement")]
@@ -1022,8 +1037,8 @@ class ExitLineRetries(unittest.TestCase):
         self.assertIn("postDelayed(countryRetryRunnable, COUNTRY_RETRY_DELAY_MS)", helper)
         # The empty-result branch uses the same helper rather than its own copy.
         body = UI[UI.index("private fun resolveExitCountry("):]
-        body = body[:body.index("private fun fetchCountryFor(")]
-        empty = body[body.index("if (country.isNullOrBlank()"):]
+        body = body[:body.index("// The four main-screen selector rows")]
+        empty = body[body.index("if (info == null || country.isNullOrBlank()"):]
         self.assertIn("armCountryRetry()", empty[:400])
         self.assertEqual(body.count("postDelayed(countryRetryRunnable"), 0)
 

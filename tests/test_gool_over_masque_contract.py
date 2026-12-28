@@ -139,11 +139,21 @@ class GoolOverMasqueContract(unittest.TestCase):
     def test_service_does_not_force_a_gateway_on_the_foreign_exit(self):
         # The exit-country chase forces WG-style peers; in gool-over-masque the
         # exit follows the inner registration, so the chase stays classic-only.
+        # v3.5.1 (mirror): the chase is honoured on every plain WARP transport
+        # (MASQUE, WireGuard, WoW, MiM), no longer GOOL-only, so the guard is
+        # the over-masque pair alone — and it latches the preference to null
+        # before anything reads it (pin, policy seed, rotation budget).
         self.assertIn(
-            'if (sessionExitCountry != null && (currentProtocol != "GOOL" ||',
+            "if (sessionExitCountry != null &&\n"
+            "            (CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this))\n"
+            "        ) {\n"
+            "            sessionExitCountry = null\n"
+            "        }",
             SERVICE,
         )
-        self.assertIn("CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this)))", SERVICE)
+        # The GOOL-only form it replaced must not come back: it would silently
+        # disable the v3.5.1 country preference on WireGuard, MASQUE and MiM.
+        self.assertNotIn('currentProtocol != "GOOL" ||', SERVICE)
         # The session endpoint reads the masque lastconn in over-masque mode
         # (run_masque saves there), the classic gool file otherwise.
         self.assertIn(
