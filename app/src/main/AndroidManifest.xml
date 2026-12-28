@@ -49,7 +49,9 @@
    </queries>
 
     <application
+        android:name=".MsnGuardApp"
         android:allowBackup="false"
+        android:supportsRtl="true"
         android:icon="@mipmap/ic_launcher"
         android:label="MSN-GUARD"
         android:roundIcon="@mipmap/ic_launcher"
@@ -57,6 +59,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@style/Theme.MsnGuard.Starting">
@@ -66,6 +69,23 @@
                 <!-- Upstream v0.8.0 gain: Android TV / leanback launcher support.
                      Harmless on phones, and there is no reason to drop it. -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!--
+              3.4.47: a share link tapped in Telegram/WhatsApp/a browser. Three
+              schemes, no host restriction; singleTop above makes a tap while
+              the app is open arrive as onNewIntent instead of a second copy.
+              No fourth scheme: this app ships two engines.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="masterdns" />
+                <data android:scheme="stormdns" />
+                <data android:scheme="cottendns" />
+                <!-- 3.4.51: SlipNet's own scheme, so a profile exported there
+                     imports here unchanged (v30 pipe record, see SlipNetLink). -->
+                <data android:scheme="slipnet" />
             </intent-filter>
             <!--
               Long-pressing the Quick Settings tile lands here.
@@ -111,6 +131,18 @@
            </intent-filter>
        </service>
 
+        <!-- 3.4.64: the resolver scan, so it outlives the editor page and the
+             screen going off. Its own notification channel and id; it never
+             touches the VPN service's notification. -->
+        <service
+            android:name=".ResolverScanService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="resolver_scan" />
+        </service>
+
         <service
             android:name=".MsnGuardTileService"
             android:icon="@drawable/ic_notification"
@@ -121,16 +153,6 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
            </intent-filter>
        </service>
-
-        <!--
-            Keeps the SHARD node list current whether or not a tunnel is up. Not
-            exported, and JobScheduler is the only caller; BIND_JOB_SERVICE is the
-            permission the platform requires so nothing else can start it.
-        -->
-        <service
-            android:name=".ShardRefreshJob"
-            android:permission="android.permission.BIND_JOB_SERVICE"
-            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

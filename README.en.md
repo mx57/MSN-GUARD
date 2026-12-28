@@ -116,9 +116,15 @@ WARP and MASQUE credentials are kept on the device and are associated with their
 
 Named profiles make it possible to keep different combinations of transport, scanner, MTU, DNS, chaining, exit, and performance preferences without rebuilding them by hand.
 
+### Exit-country preferences in chains
+
+When the final transport exposes country selection, set it in that transport's settings: Psiphon and Tor preferences apply to their final hop even when chained through WARP. WARP-family country steering is best-effort because Cloudflare uses anycast. An arbitrary custom V2Ray/Xray exit can be targeted by country only if its provider supplies that capability; the app reports the observed exit where available.
+
 ## Install
 
-Download signed APKs from [Releases](https://github.com/mbm110/MSN-GUARD/releases). GitHub Actions also provides build artifacts for development testing.
+Download signed APKs from the mirror's [Releases](https://github.com/mx57/MSN-GUARD/releases). GitHub Actions also provides build artifacts for development testing.
+
+Mirror APKs are signed with a key different from the author's upstream builds. Android may reject a mirror APK as an in-place update over an upstream-signed install; back up any data you need before uninstalling an earlier build to switch.
 
 Android 8.0 / API 26 or newer is required. On first use, Android will ask for VPN permission. The project builds separate ARM variants as well as the universal and emulator packages used for testing.
 

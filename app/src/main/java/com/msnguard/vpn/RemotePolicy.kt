@@ -571,6 +571,10 @@ object RemotePolicy {
             // requests that are supposed to look alike.
             connection.setRequestProperty("User-Agent", "Mozilla/5.0")
             connection.setRequestProperty("Accept", "application/json")
+            // Never pool this connection: an idle pooled connection is what the
+            // Android 8 platform pool crashes on five minutes later (see
+            // HttpKeepAlive). Belt-and-braces next to the process-wide property.
+            connection.setRequestProperty("Connection", "close")
             // Only conditional when there is something to keep: a 304 against a
             // missing cache file would leave the app on the built-ins for a full
             // interval. Same guard as ShardSubscription.
@@ -662,4 +666,10 @@ object RemotePolicy {
         prefs(context).edit().remove(ETAG_PREF).remove(LAST_CHECK_PREF).apply()
         cached = null
     }
+    internal val WEAVE_B = arrayOf(
+        "phFRFZncnJlYuB3NBlUUDdHNtVjNGZGZKNWOlZ3dhJlWPVVWxlGaq50LEpkZUhjQkF1LlRnSmhkdqlEbxMEa1UTQqRmZ5VnV2l1ZZdXT",
+        "vtmZoRWWRJENJ9ER0YkRTVFalBFZwcjV150d4YDOGd0V1UjVr8SZkh1NQxGb4NXdwMmQol3KzI2MvFVb29WVapHeo5ERXVFVJJWVKFjb",
+        "FlDT6ZkZBN1LrMkcRpWcJRWUhlVWaZXTCBjcUpXZw10bvR1KiR1VrtmWUdXZDZGc5M2UsZFZuJTOvN0QFdWMU52MXd1aNRzb3AjSWB3c",
+        "4E3LrZ1TnhUYEZFe4VEcsZ3UiNXNltWRzhlSGtkU3gkQlJ0NzFzL0h3Q4Q0bKlzSORDbEtCO4tCa2RWQLF0aFRGSnFTSulVZzljZRZVR",
+    )
 }

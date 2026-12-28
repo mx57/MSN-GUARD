@@ -10,10 +10,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import org.json.JSONObject
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Canvas
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.ColorDrawable
@@ -28,6 +32,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
 import android.text.InputType
+import android.text.TextUtils
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -41,6 +46,7 @@ import android.view.WindowManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.EditText
@@ -65,6 +71,9 @@ import java.net.URL
 import kotlin.math.min
 import kotlin.math.roundToInt
 import com.msnguard.vpn.profiled
+import com.msnguard.vpn.foxy.RELAYER_AUTOMATIC
+import com.msnguard.vpn.foxy.RELAYER_CUSTOM
+import com.msnguard.vpn.foxy.RELAYER_DIRECT
 
 class MainActivity : Activity() {
     private lateinit var orbitDial: OrbitDialView
@@ -85,6 +94,12 @@ class MainActivity : Activity() {
      */
     private lateinit var mimCard: MimCard
     /**
+     * The WoW twin of [chainCard]/[mimCard], in the same slot. Only ever
+     * visible with WoW (WARP-on-WARP) selected.
+     */
+    private lateinit var goolCard: GoolCard
+    private lateinit var wgOverMasqueCard: GoolCard
+    /**
      * The SHARD twin of [chainCard], in the same slot.
      *
      * Only one of the two is ever applicable — the chain wraps Psiphon/Tor, this
@@ -103,58 +118,37 @@ class MainActivity : Activity() {
 
     /** Measured once from the rail's own row count; see where it is assigned. */
     private var transportRailHeight = 0
+    /**
+     * The rail's transport list — every protocol EXCEPT MasterDNS, which is
+     * reachable only from the DNS page (3.4.31). Held as a field because the
+     * rail's index space is this list's index space, and every later
+     * `transportRail.select(...)` call must resolve against the same list.
+     */
+    private lateinit var railProtocols: List<Protocol>
     private lateinit var footerWave: OrbitFooterWave
     private lateinit var statusLed: View
     private lateinit var mainRoot: FrameLayout
     private lateinit var pageHost: FrameLayout
     private lateinit var appUpdater: AppUpdater
     private var predictiveBackCallback: Any? = null
-    private var selectedProtocol = Protocol.WIREGUARD
+    private var selectedProtocol = Protocol.MASQUE
     // v1.8.7: English keeps the exact v1.8.5 layout; fa/zh get tighter text
     // blocks and a dial no smaller than the English one. See fitConsoleToViewport.
     private val localizedTypography: Boolean get() = AppLanguage.current() != "en"
-    /**
-     * Where the one-time Auto Scan is in [AUTO_SCAN_LADDER], or -1 when it is not
-     * running.
-     *
-     * The scan exists for the user who does not know what MASQUE is: the first
-     * connect walks the four transports that need no account and no setup, keeps
-     * the one that actually carries traffic, and never asks again. It is UI-side on
-     * purpose — the service already knows how to raise one transport, and the
-     * decision of *which* to raise is exactly what this screen owns.
-     */
     // Consecutive handshook-but-empty WireGuard sessions on this device.
     // Core cached this peer (lastconn) so every retry handshakes the same
     // edge and the UI's own gate keeps tearing it down — from the user's
     // side it loops forever on Verifying. After N fails, evict the cached
     // peer so the next retry actually scans.
     private var consecutiveFakeWireguard = 0
-    private var autoScanIndex = -1
-    /**
-     * The transport selected before the scan started, restored if the whole ladder
-     * fails.
-     *
-     * Without this a failed scan would leave the user pinned to the last rung it
-     * tried (SHARD), which is the one they understand least and the one least
-     * likely to be right on the next network.
-     */
-    private var autoScanBefore: Protocol? = null
-    /**
-     * Invalidates the per-attempt watchdog. Incremented on every attempt and on
-     * every abort, so a timeout posted for attempt N cannot advance attempt N+1.
-     */
-    private var autoScanToken = 0
-
-    /**
-     * True between abandoning one rung and dialling the next.
-     *
-     * Without it the ladder skips rungs. A rung can be abandoned by the watchdog
-     * while its own FAILED broadcast is still in flight — or its teardown produces
-     * one — and the second report would advance the ladder again, so a network where
-     * MASQUE works could jump from WireGuard to SHARD. Cleared when the next rung's
-     * connect actually fires.
-     */
-    private var autoScanSettling = false
+    // 3.4.13: consecutive dead-on-arrival Lantern sessions (watchdog drops
+    // the tunnel right after connect); bounds the auto-reconnect loop.
+    private var consecutiveFakeLantern = 0
+    // 3.4.21: mid-session engine-death recoveries started by the liveness
+    // sensor (LanternEngine.onEngineHealthVerdict). Bounds its own loop the
+    // same way consecutiveFakeLantern bounds the dead-on-arrival one.
+    private var consecutiveEngineDeaths = 0
+    @Volatile private var engineRecoveryInFlight = false
     private var pendingConfig: String? = null
     /**
      * The backup JSON built before the file picker opened.
@@ -206,16 +200,36 @@ class MainActivity : Activity() {
     private val autoPingRunnable = object : Runnable {
         override fun run() {
             // The foreground check is what makes this cheap: a real HTTP request
-            // every 5s wakes the radio, and in the background nothing consumes
-            // the result. Liveness is not lost — the core's own health check
-            // (every 3s, 10s staleness limit) drops a dead tunnel regardless of
-            // whether this screen is up.
+            // every 15s wakes the radio briefly, and in the background nothing
+            // consumes the result. Liveness is not lost — the core's own health
+            // check (every 3s, 10s staleness limit) drops a dead tunnel
+            // regardless of whether this screen is up. 3.4.10 battery report:
+            // 5s woke the radio for no observable benefit.
             if (isTunnelActive() && autoPingRunning && uiForeground) {
                 pingConnection()
-                autoPingHandler.postDelayed(this, 5000L)
+                autoPingHandler.postDelayed(this, 15000L)
             }
         }
     }
+    /**
+     * The DNS console page (header MAIN/DNS pill, second face). Built lazily on
+     * the first switch to DNS and kept mounted while the app lives; the main
+     * screen stays mounted underneath so the shared header never flickers.
+     * Never closed — the pill toggles [View.GONE] instead, so a tab switch back
+     * and forth costs nothing and the remembered scroll position survives.
+     */
+    private var masterDnsPage: View? = null
+
+    /**
+     * The header pill's segments. Held as fields so a language or palette
+     * change can repaint both labels without rebuilding the header, and so
+     * the selected/unselected state can be flipped in place.
+     */
+    private var mainTabLabel: android.widget.TextView? = null
+    private var dnsTabLabel: android.widget.TextView? = null
+    private var mainTabSegment: View? = null
+    private var dnsTabSegment: View? = null
+
     private var showingSettings = false
     /**
      * Settings rows that outlive the builder that created them.
@@ -233,6 +247,10 @@ class MainActivity : Activity() {
     private var tunEngineRow: OrbitSettingsRow? = null
     private var psiphonModeRow: OrbitSettingsRow? = null
     private var cdnEdgeIpsRow: OrbitSettingsRow? = null
+    /** Lantern settings rows: server picker, like the Psiphon ones. */
+    private var lanternServerRow: OrbitSettingsRow? = null
+    private var lanternDnsRow: OrbitSettingsRow? = null
+    private var lanternPoolRow: OrbitSettingsRow? = null
     private var cdnSniRow: OrbitSettingsRow? = null
 
     /** LAN-sharing switch; its subtitle carries the live proxy address. */
@@ -316,6 +334,7 @@ class MainActivity : Activity() {
     private var trafficMonitorPage: View? = null
     private var dnsPage: View? = null
     private var donatePage: View? = null
+    private var coffeePage: View? = null
     private var mtuPage: View? = null
     private var warpSettingPage: View? = null
     private var mtuScanning: Boolean = false
@@ -339,6 +358,59 @@ class MainActivity : Activity() {
      */
     private var verifyRequest = 0
     @Volatile private var verifyInFlight = false
+
+    /**
+     * 3.4.71: repaints the live resolver-scan numbers while a DNS connect is
+     * still scanning — the DNS bar's row and the MAIN detail line, four times a
+     * second at most, the same limit the editor's scan runs under. Off unless a
+     * DNS connect is in flight.
+     */
+    private val dnsScanHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var dnsScanTickerOn = false
+    /**
+     * 3.4.86: the line [showConnected] wrote, kept so the proxy-mode scan can
+     * hand it back when the engine's scan settles. Nothing else writes the
+     * detail line while a session is connected, so this is the only owner.
+     */
+    private var connectedDetailText: String? = null
+    private val dnsScanRunnable = object : Runnable {
+        override fun run() {
+            if (!dnsScanTickerOn || isFinishing || isDestroyed) return
+            // 3.4.85 took the Verifying gate out of a proxy-mode DNS connect, and
+            // that gate was where this ticker started — so the scan numbers the
+            // engine keeps printing never reached either surface. The engine
+            // scans AFTER the session is proven here (the service waits for the
+            // s0 listener, not for the scan), so the numbers ride the connected
+            // line until the scan settles, then the line goes back to its own
+            // text. VPN mode keeps the window it always had: while Connecting.
+            val proxyScan = TunnelStatus.isProxyMode && isDnsSession() &&
+                visualState == OrbitDialView.State.CONNECTED
+            if (proxyScan) {
+                if (dnsScanFinished()) {
+                    connectedDetailText?.let { connectionDetail.text = it }
+                    stopDnsScanTicker()
+                    renderMasterDnsBar()
+                    return
+                }
+                dnsScanLabelLine()?.let {
+                    connectionDetail.text = it
+                    renderMasterDnsBar()
+                }
+                dnsScanHandler.postDelayed(this, DNS_SCAN_REFRESH_MS)
+                return
+            }
+            if (visualState != OrbitDialView.State.CONNECTING) {
+                stopDnsScanTicker()
+                return
+            }
+            val line = dnsScanLabelLine()
+            if (line != null) {
+                connectionDetail.text = line
+                renderMasterDnsBar()
+            }
+            dnsScanHandler.postDelayed(this, DNS_SCAN_REFRESH_MS)
+        }
+    }
     /** Consecutive failed health checks while nominally connected. */
     private var pingFailureStreak = 0
     /**
@@ -396,6 +468,18 @@ class MainActivity : Activity() {
      */
     private var coreExitIp = ""
     private var coreExitCountry = ""
+    /**
+     * Exit detail lines for the card, resolved from [coreExitIp] by the geo
+     * lookup: the city the exit gateway sits in, its operator and autonomous
+     * system. Display only — never feeds the rotation, which is country-based.
+     * Cleared whenever the measured address changes so a stale city cannot
+     * ride onto a new exit.
+     */
+    private var coreExitCity = ""
+    private var coreExitIsp = ""
+    private var coreExitAsn = ""
+    /** The address the city/isp/asn above describe. Guards against stale detail. */
+    private var exitDetailIp = ""
     /** Generation counter for country lookups, so a stale one cannot repaint. */
     @Volatile private var countryRequest = 0
     /**
@@ -443,15 +527,24 @@ class MainActivity : Activity() {
             // return: in native TUN mode our own HTTP request bypasses the tunnel.
             intent.getStringExtra(MsnGuardVpnService.EXTRA_EXIT_IP)?.let { ip ->
                 if (ip.isNotBlank()) {
+                    // Same address again (a re-report, or the activity was
+                    // recreated) keeps the country already known. Only a
+                    // different address invalidates it.
+                    if (ip != coreExitIp) {
+                        coreExitCountry = ""
+                        coreExitCity = ""
+                        coreExitIsp = ""
+                        coreExitAsn = ""
+                        exitDetailIp = ""
+                    }
                     coreExitIp = ip
-                    coreExitCountry = ""
                     // The core reports an exit only after the tunnel is stable.
                     // Do not start country work while the dial is still connecting.
                     if (!exitLookupAllowed) return
                     // An in-flight HTTP lookup must not overwrite this with the
                     // carrier's address when it finishes late.
                     ipRequest++
-                    exitNodeCard.render(ip, null, isTunnelActive())
+                    renderExitCard(ip, "", isTunnelActive())
                     if (isTunnelActive()) updateNotificationHealth(ip = ip)
                     // The country is a property of the address, not of the link the
                     // question travels over, so it can be asked over the carrier.
@@ -466,51 +559,63 @@ class MainActivity : Activity() {
                 trafficSpeedRx = intent.getLongExtra(MsnGuardVpnService.EXTRA_TRAFFIC_SPEED_RX, 0)
                 renderTrafficMonitor()
                 renderHomeMetrics()
+                // 3.4.82 (work 2): the pool cards follow the same tick, so a
+                // change the engine prints is on screen within a second.
+                refreshMasterDnsResolverCards()
                 return
             }
             when (intent.getStringExtra(MsnGuardVpnService.EXTRA_STATUS)) {
-                MsnGuardVpnService.STATUS_CONNECTING -> showConnecting(
-                    intent.getStringExtra(MsnGuardVpnService.EXTRA_DETAIL),
-                    intent.getIntExtra(MsnGuardVpnService.EXTRA_PROGRESS, -1),
-                )
+                MsnGuardVpnService.STATUS_CONNECTING -> {
+                    showConnecting(
+                        intent.getStringExtra(MsnGuardVpnService.EXTRA_DETAIL),
+                        intent.getIntExtra(MsnGuardVpnService.EXTRA_PROGRESS, -1),
+                        intent.getIntExtra(MsnGuardVpnService.EXTRA_STEPS, 0),
+                    )
+                    // 3.4.87: a proxy-mode DNS connect now waits for healthy
+                    // resolvers before it reports Connected, and this ticker is
+                    // the only thing painting that wait. Started here as well as
+                    // in showConnected, so the numbers are live from the first
+                    // scan line the service forwards.
+                    if (TunnelStatus.isProxyMode && isDnsSession()) startDnsScanTicker()
+                }
                 MsnGuardVpnService.STATUS_STARTING -> showStarting()
                 MsnGuardVpnService.STATUS_SCANNING -> showScanning()
                 // NOT showConnected(). The service's CONNECTED only means the
                 // transport handshake finished; it is not proof that payload
                 // crosses. beginVerification() proves it before the UI claims it.
                 MsnGuardVpnService.STATUS_CONNECTED -> beginVerification()
-                MsnGuardVpnService.STATUS_FAILED -> {
-                    // A rung of the Auto Scan died: move to the next transport instead
-                    // of painting a red dial the user cannot act on. advanceAutoScan()
-                    // returns false when the ladder is exhausted, and then the failure
-                    // is shown normally.
-                    if (!advanceAutoScan()) {
-                        showFailure(intent.getStringExtra(MsnGuardVpnService.EXTRA_DETAIL))
-                    }
-                }
+                MsnGuardVpnService.STATUS_FAILED ->
+                    showFailure(intent.getStringExtra(MsnGuardVpnService.EXTRA_DETAIL))
                 MsnGuardVpnService.STATUS_DISCONNECTED -> {
                     // Our own verification teardown produces this broadcast. Keep
                     // the "no traffic passes" message instead of overwriting it
                     // with a generic "Not connected".
                     if (suppressNextDisconnectedPaint) {
                         suppressNextDisconnectedPaint = false
-                        // NOT while the Auto Scan is between rungs. Re-enabling here
-                        // un-dims the rail and the OVER WARP card for the 1.5s settle,
-                        // and the next rung's CONNECTING dims them again — on the
-                        // phone that is the lower half of the screen blinking once
-                        // per rung. The scan keeps the controls locked throughout.
-                        if (autoScanIndex < 0) setModeEnabled(true)
-                    } else if (autoScanIndex >= 0) {
-                        // A SECOND disconnected broadcast from the same teardown: the
-                        // native worker's exit branch and stopTunnel()'s tail can each
-                        // emit one depending on which finishes first, and only the
-                        // first is consumed by the flag above. Painting it would drop
-                        // "Not connected" over the scan's own progress line and reset
-                        // the metrics mid-search. The scan owns this screen until it
-                        // ends.
-                        ConnectionLog.record("Auto Scan: teardown broadcast ignored between rungs")
+                        setModeEnabled(true)
                     } else {
                         showDisconnected()
+                    }
+                    // Second half of a transport swap started on the DNS bar.
+                    // The service tears the old transport down before it
+                    // broadcasts, so the ordinary connect path is clear here.
+                    if (masterDnsSwitchPending) {
+                        masterDnsSwitchPending = false
+                        masterDnsSwitchSeq++
+                        // This fires on whatever DISCONNECTED arrives next, which
+                        // may be much later than the swap and after the user has
+                        // changed things. Re-check the two facts the swap relied
+                        // on; if either moved, drop it instead of connecting.
+                        val stillSelected = !(preferences()
+                            .getString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, "") ?: "").isBlank()
+                        val stillDns = selectedProtocol == Protocol.MASTERDNS
+                        if (stillSelected && stillDns) {
+                            window.decorView.post {
+                                if (!isFinishing && !isDestroyed) toggleTunnel()
+                            }
+                        } else {
+                            renderMasterDnsBar()
+                        }
                     }
                 }
             }
@@ -536,6 +641,12 @@ class MainActivity : Activity() {
         // The application context outlives this activity, so a mid-session
         // recreate() never orphans it.
         AppLanguage.appContext = applicationContext
+        // Fresh UI-only process (no service, no prior sign-in): FoxySettings /
+        // FoxyRemoteConfig defaults must be live before ANY Foxy request this
+        // screen makes (quota fetch, sign-in bootstrap), or defaultRelayerConfig
+        // silently falls back to AUTOMATIC and drops the user's CUSTOM relayer
+        // (v3.2.27 audit). Idempotent — the service calls it too.
+        com.msnguard.vpn.foxy.FoxyRemoteConfig.init(applicationContext)
         palette = AppAppearance.load(this)
         // Profiles: prefix any settings key written before this feature existed,
         // so an upgrade keeps every value the user set. Idempotent — a second
@@ -585,10 +696,21 @@ class MainActivity : Activity() {
         )
 
         appUpdater = AppUpdater(this)
-        // Registers the periodic SHARD list refresh. Idempotent, so calling it on
-        // every launch is how the job gets re-registered after an app update — a
-        // package replace clears JobScheduler's registrations for the app.
-        ShardRefreshJob.schedule(this)
+        // 3.4.15 EXIT-STOP: the SHARD-list JobScheduler job is GONE. The
+        // user's standing rule (2026-11-24): once the user disconnects and
+        // leaves the app, the app must draw ZERO battery — no background
+        // wake-ups of any kind. A periodic job that wakes the process every
+        // 6 hours while the app is closed violated it by design. The
+        // foreground refreshIfDue calls below already keep every list fresh
+        // each time the app opens: they return without I/O when the cache
+        // is young, and their min-interval/single-flight flags prevent any
+        // double fetch. What stays here instead is a CANCEL: any device
+        // upgrading from an older build still carries the old registration
+        // in its JobScheduler table (manifest-declared services are how it
+        // re-registers), and one pending job could still fire once after
+        // "uninstall-grade" silence. Cancelling the id here, on every
+        // launch, retires those stale registrations for good.
+        ShardRefreshJob.cancel(this)
         // And one opportunistic refresh now. The job's window is up to six hours
         // wide; someone who installs the app and taps SHARD immediately should not
         // have to wait for it. Returns without I/O if the list is already fresh.
@@ -604,7 +726,7 @@ class MainActivity : Activity() {
         // Orbit console. Every control below is built in onCreate so a single
         // pass wires the whole screen; no XML layouts exist in this app.
         orbitDial = OrbitDialView(this, palette).apply {
-            setOnClickListener { toggleTunnel() }
+            setOnClickListener { onMainDialTapped() }
         }
         connectionTitle = label(
             textSize = if (localizedTypography) 25f else 21f,
@@ -621,7 +743,7 @@ class MainActivity : Activity() {
                 setPadding(dp(10), 0, dp(10), 0)
             }
             // One line, always. Every headline this view shows is short ("Connecting",
-            // "Auto Scan", "Connection degraded"), and a wrap would change the
+            // "Connection degraded"), and a wrap would change the
             // console's height — see connectionDetail below for why that is the
             // expensive kind of change.
             maxLines = 1
@@ -638,8 +760,6 @@ class MainActivity : Activity() {
             // measured height, and [fitConsoleToViewport] answers a height change by
             // rescaling the dial — which relayouts the whole column, which is the
             // "screen goes and comes back" the user sees under the OVER WARP card.
-            // With the Auto Scan the messages change several times per connect, so
-            // what used to be one settle became a series of them: the flicker.
             //
             // Fixed at two lines the height is constant, the fit pass settles once,
             // and nothing below the dial moves for the rest of the session. Ellipsis
@@ -656,12 +776,12 @@ class MainActivity : Activity() {
             isFocusable = true
             setOnClickListener { pingConnection() }
         }
-        chipProtocol = label(selectedProtocol.label.uppercase(), 12f, MUTED, TypefaceStyle.MEDIUM).apply {
+        chipProtocol = label(transportLabel().uppercase(), 12f, MUTED, TypefaceStyle.MEDIUM).apply {
             gravity = Gravity.CENTER
             letterSpacing = spacing(0.08f)
         }
         selectedProtocol = savedProtocol()
-        chipProtocol.text = selectedProtocol.label.uppercase()
+        chipProtocol.text = transportLabel().uppercase()
         // One accent per tile, as in the approved mock: download mint, upload
         // violet, speed amber. They were all `primary` before, which is why every
         // sparkline looked identical.
@@ -680,9 +800,31 @@ class MainActivity : Activity() {
         exitNodeCard = ExitNodeCard(this, palette) { refreshPublicIp() }
         chainCard = ChainModeCard(this, palette) { armed -> setChainArmed(armed) }
         mimCard = MimCard(this, palette) { armed -> setMimArmed(armed) }
+        // 3.2.45: onToggle is no longer the last parameter (the carrier cards
+        // pass strings after it), so the lambda must be a named argument — a
+        // trailing lambda would bind to `name` and fail to compile.
+        goolCard = GoolCard(this, palette, onToggle = { armed -> setGoolArmed(armed) })
+        // WireGuard over MASQUE (3.2.45): the same carrier view, the WireGuard
+        // transport's own strings and its own remembered pref.
+        wgOverMasqueCard = GoolCard(
+            this, palette,
+            onToggle = { armed -> setWgOverArmed(armed) },
+            title = Strings.t("WIREGUARD OVER MASQUE"),
+            onText = Strings.t("foreign exit — the identity registers through the tunnel"),
+            offText = Strings.t("plain wireguard, a local exit"),
+            name = "WireGuard over Masque",
+        )
         smartSplitCard = SmartSplitCard(this, palette) { on -> setSmartSplitEnabled(on) }
-        transportRail = TransportRail(this, palette, Protocol.entries.map { railLabel(it) }) { index ->
-            updateConnectionMode(Protocol.entries[index])
+        // v3.2.26: perRow=4 — the eight transports sit in two rows of four:
+        // WireGuard · MASQUE · WoW · Lantern / Psiphon · Tor · Foxy · SHARD.
+        // The 7-label fallback keeps its own 3+4 special case inside TransportRail.
+        // 3.4.31: MASTERDNS is deliberately NOT on the rail — a ninth label
+        // would force a third row and [fitConsoleToViewport] would pay for it
+        // by shrinking the dial, which is the one layout change this feature
+        // is forbidden to make. It is selected from the DNS page instead.
+        railProtocols = Protocol.entries.filter { it != Protocol.MASTERDNS }
+        transportRail = TransportRail(this, palette, railProtocols.map { railLabel(it) }, perRow = 4) { index ->
+            updateConnectionMode(railProtocols[index])
         }
         // Height follows the grid rather than being a constant: the rail decides how
         // many rows six transports need, and a hardcoded dp(46) would squash them.
@@ -692,7 +834,7 @@ class MainActivity : Activity() {
         // keeps the v1.8.5 38dp exactly.
         transportRailHeight = dp(8) + transportRail.rowCount *
             (if (localizedTypography) dp(34) else dp(38))
-        transportRail.select(Protocol.entries.indexOf(selectedProtocol), animate = false)
+        transportRail.select(railProtocols.indexOf(selectedProtocol), animate = false)
         renderChainCard()
         // The dead space under the action bar looked like a rendering bug. It is
         // now a thin signal trace that idles flat and grey, and ripples in the
@@ -749,8 +891,11 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
-            leftMargin = dp(20)
-            rightMargin = dp(20)
+            // 3.4.25 (audit §6.2): start/end margins — physical left/right do
+            // not flip in RTL, so the header sat 20dp off the wrong edge in
+            // Persian.
+            marginStart = dp(20)
+            marginEnd = dp(20)
             topMargin = dp(10)
         })
         mainRoot.setOnApplyWindowInsetsListener { _, insets ->
@@ -762,6 +907,16 @@ class MainActivity : Activity() {
                 topMargin = insets.systemWindowInsetTop + dp(52)
                 bottomMargin = insets.systemWindowInsetBottom
                 consoleScroll.layoutParams = this
+            }
+            // The DNS page rides the same top rule as the console, so the
+            // shared header keeps its clearance over BOTH tab bodies. The
+            // page is added later; guard for it being absent.
+            masterDnsPage?.let { page ->
+                (page.layoutParams as FrameLayout.LayoutParams).apply {
+                    topMargin = insets.systemWindowInsetTop + dp(52)
+                    bottomMargin = insets.systemWindowInsetBottom
+                    page.layoutParams = this
+                }
             }
             insets
         }
@@ -790,16 +945,55 @@ class MainActivity : Activity() {
         // the user picks a language while the real UI is already behind it — not
         // a blank splash. Records a choice on any exit path, so it shows once.
         showLanguagePickerOnce()
+        // MSN 3.4.22: the coffee popup. NEVER on the first run — the user
+        // asked for a 7-day grace: first appearance only once the app has
+        // been installed for a full week (packageManager.firstInstallTime,
+        // so it survives log/data wipes and is a NEW day only on a true
+        // reinstall), then every 7 days after each «بعداً». Checked in the
+        // FOREGROUND on activity start — no JobScheduler, no WorkManager,
+        // no alarms, no battery: the EXIT-STOP rule. "بعداً"
+        // re-arms 7 days from the CURRENT day; "دیگه نشون نده" is
+        // permanent. Clearing the app's data keeps firstInstallTime intact,
+        // so a data wipe does not throw the user back to day zero — and an
+        // UNINSTALL resets it, which is correct: that is a new install.
+        if (AppLanguage.hasChosen(this)) maybeShowCoffeePopup()
         // Reattach to a tunnel that is already up. Without this the dial opens in
         // the disconnected state while the VPN is running, and the session timer
         // would only start on the next status broadcast. [adoptRunningTunnel]
         // keeps the elapsed time honest by reading the service's connect
         // timestamp, and runs again on every resume — see its own comment.
         if (!adoptRunningTunnel()) refreshPublicIp()
+        // 3.4.31: restore the MAIN/DNS tab the user left the app on. Runs after
+        // the whole first frame is built (see onCreate's ordering) so the DNS
+        // page, when remembered, covers the console only after it rendered.
+        restoreHomeTab()
+        // 3.4.47: the app was opened BY a share link. Posted, so the DNS page
+        // exists before the import asks to show it; only on a cold start, since
+        // onNewIntent owns every later one.
+        if (savedInstanceState == null && intent?.data != null) {
+            mainRoot.post { handleShareLinkIntent(intent) }
+        }
+    }
+
+    /** 3.4.47: a share link tapped while the app is already open. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.data != null) mainRoot.post { handleShareLinkIntent(intent) }
     }
 
     override fun onStart() {
         super.onStart()
+        // 3.4.21: the mid-session liveness sensor. The callback fires on the
+        // sidecar's log thread, so bounce to the UI thread before touching
+        // activity state. Registered here (not onCreate) so a recreated
+        // activity picks it up too; LanternEngine is an object, the setter is
+        // idempotent, and onStop leaves the last callback in place harmlessly
+        // (the in-flight guard and runOnUiThread isFinishing checks stop a
+        // dead activity from acting).
+        LanternEngine.onEngineHealthVerdict = { reason ->
+            runOnUiThread { if (!isFinishing && !isDestroyed) onLanternEngineDeath(reason) }
+        }
         val filter = IntentFilter(MsnGuardVpnService.ACTION_STATUS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -820,9 +1014,17 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         com.msnguard.vpn.foxy.FoxyBrowserLogin.close()
+        // A verification still in flight dies with this instance (its verdict
+        // only ever painted this activity). Release the row from "Connecting…"
+        // so a swiped-away app cannot leave the notification stuck on it over
+        // a live tunnel — it falls back to the service's own handshake edge.
+        if (verifyInFlight) {
+            reportVerifyState(MsnGuardVpnService.VERIFY_PHASE_ABANDONED)
+        }
         // The session ticker is a Handler post, not tied to a view, so it has to
         // be cancelled by hand. The dial's own animators already stop in
         // onDetachedFromWindow.
+        stopDnsScanTicker()
         sessionHandler.removeCallbacks(sessionTicker)
         autoPingHandler.removeCallbacks(autoPingRunnable)
         ipRetryHandler.removeCallbacks(ipRetryRunnable)
@@ -831,6 +1033,14 @@ class MainActivity : Activity() {
                 onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
             }
         }
+        // The offline server picker boots a list-only Lantern sidecar. If the
+        // picker is gone and no Lantern tunnel is up, reap it now instead of
+        // waiting for the 4-minute idle reaper. The engine-side guards make
+        // this a no-op while a Lantern connect/session is live.
+        lanternPickerOpen = false
+        LanternEngine.stopIdleListOnly()
+        // 3.4.49: nothing keeps turning once this instance is gone.
+        masterDnsBarButton?.let { setMasterDnsBarSpinning(false, it) }
         super.onDestroy()
     }
 
@@ -862,6 +1072,24 @@ class MainActivity : Activity() {
         // visibly passing traffic. Field report, and the exact reason this call is
         // here and not only in onCreate.
         adoptRunningTunnel()
+        // 3.4.23: the field report's sharper case — the user tapped Connect and
+        // the screen went dark WHILE the dial still read CONNECTING. The service
+        // then connected with the receiver unregistered, so the CONNECTED
+        // broadcast reached nobody and the gate never started; adoptRunningTunnel
+        // above refuses to touch a CONNECTING paint ("the gate owns the paint"),
+        // which left the dial stuck on Connecting over a working tunnel for as
+        // long as the session lived. Replay the missed edge: the service wrote
+        // its last status at the exact moment it broadcast, so this is the same
+        // fact the UI missed — routed through the SAME verification gate the
+        // broadcast would have fed (beginVerification proves a real probe/bytes
+        // before it ever paints connected), never a blind paint.
+        if (visualState == OrbitDialView.State.CONNECTING && !verifyInFlight &&
+            TunnelStatus.lastServiceStatus == MsnGuardVpnService.STATUS_CONNECTED &&
+            TunnelStatus.isActive()
+        ) {
+            ConnectionLog.record("UI resume: replaying the CONNECTED edge missed while the screen was off")
+            beginVerification()
+        }
         // The LAN-sharing subtitle carries a live network address, and the usual way
         // to get one is to leave for the system Wi-Fi/hotspot screen and come back.
         // Every row this touches is null unless the settings page is on screen, so
@@ -896,6 +1124,14 @@ class MainActivity : Activity() {
         }
         if (requestCode == BACKUP_IMPORT_REQUEST) {
             if (resultCode == RESULT_OK) data?.data?.let(::readBackup)
+            return
+        }
+        if (requestCode == MASTERDNS_IMPORT_REQUEST) {
+            if (resultCode == RESULT_OK) data?.data?.let(::readMasterDnsResolvers)
+            return
+        }
+        if (requestCode == MASTERDNS_KEY_IMPORT_REQUEST) {
+            if (resultCode == RESULT_OK) data?.data?.let(::readMasterDnsPrivateKey)
             return
         }
         if (requestCode == VPN_REQUEST && resultCode == RESULT_OK) {
@@ -952,7 +1188,7 @@ class MainActivity : Activity() {
     private fun startAutoPing() {
         autoPingRunning = true
         autoPingHandler.removeCallbacks(autoPingRunnable)
-        autoPingHandler.postDelayed(autoPingRunnable, 5000L)
+        autoPingHandler.postDelayed(autoPingRunnable, 15000L)
     }
 
     private fun stopAutoPing() {
@@ -974,6 +1210,17 @@ class MainActivity : Activity() {
                 pingInFlight = false
                 if (request == latencyRequest && isTunnelActive()) {
                     chipLatency.text = result.second?.let { Strings.tf("Latency %s ms", it.toInt()) } ?: Strings.t("Latency n/a")
+                    // 3.4.71: on a DNS session this probe is a latency sample
+                    // and nothing more. WhiteDNS's rule — a DNS connect ends
+                    // when the user disconnects, the engine dies or its
+                    // listener dies, never because an HTTP probe missed. The
+                    // streak stays at zero so no later round can inherit a
+                    // half-built strike and tear a live session down.
+                    if (isDnsSession()) {
+                        pingFailureStreak = 0
+                        updateNotificationHealth(ping = result.first)
+                        return@runOnUiThread
+                    }
                     val reachable = result.second
                     // Bytes moved since the previous judgement, taken before the
                     // branches below because both of them need it.
@@ -1002,13 +1249,24 @@ class MainActivity : Activity() {
                         selectedProtocol == Protocol.WIREGUARD &&
                             CoreConfig.warpExitChainMode(this@MainActivity, CoreConfig.WarpTransport.WIREGUARD) == CoreConfig.WARP_EXIT_CHAIN_WARP_OVER_V2RAY &&
                             TunEnginePref.get(this@MainActivity) != TunEnginePref.LEGACY
+                    // 3.4.21 field log (msn-guard-log__2_): in an engine-owned
+                    // Lantern session the app is excluded from the TUN and
+                    // neither tun2socks nor proxy-mode is set, so the old
+                    // `!isNativeTunMode` fallback alone read the carrier-link
+                    // probe as tunnel-proof. A dead front path then left the
+                    // dial green for 1h42m while retry noise crossed the TUN.
+                    // A Lantern session's health probe is carrier-side: it may
+                    // paint latency, never a verdict. (The engine's own liveness
+                    // sensor in LanternEngine owns Lantern's verdicts now.)
+                    val lanternCarrierProbe = selectedProtocol == Protocol.LANTERN &&
+                        !Tun2SocksManager.isRunning && !TunnelStatus.isProxyMode
                     val probeRodeTunnel = TunnelStatus.isActive() &&
-                        !reverseWireguardEngineProbe &&
+                        !reverseWireguardEngineProbe && !lanternCarrierProbe &&
                         (Tun2SocksManager.isRunning || TunnelStatus.isProxyMode || !TunnelStatus.isNativeTunMode)
                     if (reachable != null) {
                         pingFailureStreak = 0
                         if (visualState == OrbitDialView.State.DEGRADED) showConnected(restored = true)
-                    } else if (movedBytes >= BUSY_TUNNEL_RX_BYTES || counterRestarted) {
+                    } else if (movedBytes >= BUSY_TUNNEL_RX_BYTES && !lanternCarrierProbe || counterRestarted) {
                         // A probe that timed out while the TUN carried real payload
                         // says nothing about the tunnel's health. Measured: under a
                         // speed-test-shaped load one shared tor pushed probe RTT to
@@ -1199,6 +1457,173 @@ class MainActivity : Activity() {
         return trafficRx >= target
     }
 
+    /**
+     * 3.4.71: is this session one of the DNS transports?
+     *
+     * MasterDNS, StormDNS, CottenDNS and the eight SlipNet modes all sit behind
+     * the single [Protocol.MASTERDNS] rail entry, so the running engine is what
+     * separates them from every other rail. Read live: this is asked after
+     * STATUS_CONNECTED, when the engine process is already up.
+     */
+    private fun isDnsSession(): Boolean =
+        selectedProtocol == Protocol.MASTERDNS &&
+            (MasterDnsEngine.isRunning || SlipNetEngine.isRunning)
+
+    /** The local SOCKS port the running DNS session publishes. */
+    private fun dnsSocksPort(): Int =
+        if (SlipNetEngine.isRunning) SlipNetEngine.BRIDGE_PORT else MasterDnsEngine.PORT
+
+    /**
+     * 3.4.71 — the WhiteDNS rule for a DNS connect: the listener is the proof.
+     *
+     * A DNS engine scans thousands of resolvers before it can claim anything.
+     * The 3.4.69 log spent 46 s on 7629 of them, came up, carried 22 s of real
+     * DNS and TCP, and was torn down by an HTTP probe that had one attempt to
+     * answer — see [beginVerification]. WhiteDNS never lets that happen: it
+     * waits for its own local SOCKS port to accept TCP, every 500 ms, with no
+     * deadline, and keeps the session until the user disconnects or the engine
+     * itself dies.
+     *
+     * That is exactly what this does. No probe result can stop the wait, stop
+     * the engine, or close Hev; [verifyRequest] moving is the only exit — the
+     * user's disconnect, a service-side teardown, or the engine-death watchdog
+     * all take that path.
+     */
+    private fun verifyDnsListener(request: Int) {
+        showVerifying()
+        startDnsScanTicker()
+        Thread {
+            val port = dnsSocksPort()
+            ConnectionLog.record(
+                "DNS verification: waiting for 127.0.0.1:$port to accept TCP — " +
+                    "no HTTP probe can end this session"
+            )
+            var waitedMs = 0L
+            var noted = false
+            while (request == verifyRequest) {
+                // 3.4.72: the listener is not the only thing that can go quiet.
+                // If the engine itself has exited, no port will ever answer —
+                // WhiteDNS fails this wait instead of hanging on it, checking
+                // the process every iteration. Same rule here, no deadline
+                // added: a live engine with a silent listener keeps waiting.
+                if (!dnsEngineAlive()) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (request != verifyRequest) return@runOnUiThread
+                        ConnectionLog.record(
+                            "DNS engine exited before its listener answered " +
+                                "(${activeDnsEngineLabel()}, 127.0.0.1:$port, after ${waitedMs}ms) — session failed"
+                        )
+                        stopDnsScanTicker()
+                        // The same shape a failed connect leaves: the session is
+                        // torn down from here (it is the UI's failure to report,
+                        // and a user-initiated stop, so no auto-reconnect loop
+                        // on a config whose engine dies), and the dial is left in
+                        // its failed state, ready for a retry.
+                        suppressNextDisconnectedPaint = true
+                        startService(Intent(this, MsnGuardVpnService::class.java)
+                            .setAction(MsnGuardVpnService.ACTION_DISCONNECT))
+                        showFailure(Strings.t(
+                            "The DNS engine stopped before its listener answered — tap the dial to retry"
+                        ))
+                    }
+                    return@Thread
+                }
+                if (dnsListenerAnswers(port)) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (request != verifyRequest) return@runOnUiThread
+                        verifyInFlight = false
+                        ConnectionLog.record("DNS listener answered on 127.0.0.1:$port — connected")
+                        consecutiveFakeWireguard = 0
+                        consecutiveFakeLantern = 0
+                        consecutiveEngineDeaths = 0
+                        showConnected()
+                        stopDnsScanTicker()
+                        // Latency is cosmetic: a failed probe changes nothing here.
+                        Thread {
+                            val probe = pingAnyEndpoint()
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                if (request != verifyRequest) return@runOnUiThread
+                                probe?.let {
+                                    chipLatency.text = Strings.tf("Latency %s ms", it.second.toInt())
+                                }
+                            }
+                        }.apply { isDaemon = true }.start()
+                    }
+                    return@Thread
+                }
+                if (!noted && waitedMs >= DNS_LISTENER_NOTE_MS) {
+                    noted = true
+                    ConnectionLog.record(
+                        "DNS listener still quiet on 127.0.0.1:$port after ${waitedMs / 1000}s — " +
+                            "still waiting, the session is not dropped"
+                    )
+                }
+                Thread.sleep(DNS_LISTENER_POLL_MS)
+                waitedMs += DNS_LISTENER_POLL_MS
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** One TCP accept test against the engine's own listener. */
+    private fun dnsListenerAnswers(port: Int): Boolean =
+        DnsListenerProbe.answers(port, DNS_LISTENER_TIMEOUT_MS.toInt())
+
+    /**
+     * 3.4.72: is the DNS engine still there to answer?
+     *
+     * The same test the session watchdog uses, with one addition: SlipNet's
+     * `isRunning` is a flag set at start and cleared only by stop(), so a
+     * sidecar that dies on its own would read as running forever. Its child
+     * is checked too, which is what that flag is meant to stand for.
+     */
+    private fun dnsEngineAlive(): Boolean = DnsVerifyGate.engineAlive(
+        masterRunning = MasterDnsEngine.isRunning,
+        slipnetRunning = SlipNetEngine.isRunning,
+        slipnetChildAlive = SlipNetEngine.isAlive,
+    )
+
+    /** The word the row and the MAIN line both start with, in the live phase. */
+    private fun dnsScanLabel(): String = when {
+        // 3.4.86: a proxy-mode DNS scan runs after the session is Connected, so
+        // the label has to agree with the dial rather than say Connecting.
+        visualState == OrbitDialView.State.CONNECTED -> Strings.t("Connected")
+        verifyInFlight -> Strings.t("Verifying…")
+        else -> Strings.t("Connecting…")
+    }
+
+    /**
+     * True once the engine has reported the scan it is running as finished.
+     * Until it reports any count at all this is false — a scan that has not
+     * started yet is not a scan that has settled.
+     */
+    private fun dnsScanFinished(): Boolean {
+        val s = DnsScanProgress.current() ?: return false
+        return s.total > 0 && s.done >= s.total
+    }
+
+    /**
+     * The one resolved line, shared by the DNS bar and MAIN so the two can never
+     * disagree: `Connecting… · Scanning resolvers 16 / 7629 · 8 healthy`.
+     * Null until the engine has reported a real count.
+     */
+    private fun dnsScanLabelLine(): String? =
+        DnsScanProgress.line(dnsScanLabel(), Strings.t("Scanning resolvers %s / %s · %s healthy"))
+
+    private fun startDnsScanTicker() {
+        if (dnsScanTickerOn) return
+        dnsScanTickerOn = true
+        dnsScanHandler.removeCallbacks(dnsScanRunnable)
+        dnsScanHandler.postDelayed(dnsScanRunnable, DNS_SCAN_REFRESH_MS)
+    }
+
+    private fun stopDnsScanTicker() {
+        dnsScanTickerOn = false
+        dnsScanHandler.removeCallbacks(dnsScanRunnable)
+    }
+
     private fun beginVerification() {
         // Already verified and live: a Psiphon rotation and the native core's own
         // reconnect loop both re-broadcast CONNECTED mid-session, and neither must
@@ -1210,6 +1635,63 @@ class MainActivity : Activity() {
         if (verifyInFlight) return
         verifyInFlight = true
         val request = ++verifyRequest
+        // The notification follows this gate: the service's handshake edge and
+        // this proof are different moments, and a row that says "Connected"
+        // while the dial still says "Connecting" is the exact contradiction
+        // the field report called out. Report the phase so the row holds
+        // "Connecting…" until this gate passes.
+        reportVerifyState(MsnGuardVpnService.VERIFY_PHASE_VERIFYING)
+
+        // ==== 3.4.71: a DNS connect never waits on an HTTP probe ====
+        //
+        // The 3.4.69 field log (2026-12-08 11:34, StormDNS, 7629 resolvers):
+        // the engine came up, logged "connected — StormDNS up on port 10886",
+        // carried 22 seconds of real DNS and TCP — and this gate killed it with
+        // "No reachability after 1 probe(s)". One sweep of [pingAnyEndpoint] is
+        // four generate_204 hosts at up to 5 s each, so a single miss already
+        // outran [VERIFY_TIMEOUT_MS]; the gate never got a second look, and the
+        // only thing it measured was a probe, never the tunnel.
+        //
+        // WhiteDNS's rule, and now ours: a DNS session is up when its engine is
+        // up and its own local SOCKS listener accepts TCP. The HTTP probe stays
+        // a latency figure and a status label; it cannot end the session.
+        if (isDnsSession()) {
+            // ==== 3.4.85: a proxy-mode DNS session has no listener to poll ====
+            //
+            // The 3.4.84 field log (18:04:04) shows the session fully up — the
+            // s0 listener bound on loopback, the HTTP proxy chained to it, and
+            // `MasterDNS proxy: connected — s0 on <port> (the engine's own
+            // listener)` — and the dial still sat on Verifying at 80% forever.
+            // (The log's concrete ports are left out on purpose: the DNS page
+            // contracts forbid a UI literal for the HTTP proxy port.)
+            //
+            // The gate was asking the wrong port. [dnsSocksPort] answers with the
+            // engine's own constant (MasterDNS/StormDNS 10886, SlipNet's bridge)
+            // because in TUN mode that is where the engine listens. In proxy mode
+            // the engine takes the port the user chose (10808 by default), and
+            // the service's `startMasterDnsProxy` already proved it BEFORE it
+            // broadcast CONNECTED: `awaitTcpListener` refuses to return until
+            // something accepts TCP there, with a 10 s ceiling. Polling 10886
+            // here can only ever time out.
+            //
+            // VPN-mode DNS keeps its gate exactly as it was: there the engine
+            // really does listen on its own port, the service's probe is skipped
+            // (`Probe: skipped for MASTERDNS — proxy mode, nothing is tunneled to
+            // test`), and this listener check is the one that proves the session.
+            // MAIN's own transports above and below are untouched.
+            if (TunnelStatus.isProxyMode) {
+                ConnectionLog.record(
+                    "Verification skipped — DNS in SOCKS proxy mode: the service " +
+                        "already proved its s0 listener before CONNECTED"
+                )
+                showVerifying()
+                showConnected()
+                verifyInFlight = false
+                return
+            }
+            verifyDnsListener(request)
+            return
+        }
 
         // DIAGNOSTIC BYPASS — plain SHARD only.
         //
@@ -1270,7 +1752,7 @@ class MainActivity : Activity() {
         showVerifying()
         Thread {
             val budget = verifyTimeoutMs()
-            val deadline = System.currentTimeMillis() + budget
+            var deadline = System.currentTimeMillis() + budget
             // In native TUN mode the HTTP probe rides the carrier link, not the
             // tunnel, so it proves nothing. Gate on in-tunnel bytes instead and
             // use the probe only for the latency figure afterwards.
@@ -1284,6 +1766,10 @@ class MainActivity : Activity() {
                     if (moved) {
                         ConnectionLog.record("Tunnel is passing traffic — verified from inside the tunnel")
                         consecutiveFakeWireguard = 0
+                        consecutiveFakeLantern = 0
+                        // 3.4.21: a verified session is a healthy session —
+                        // the engine-death recovery counter starts clean.
+                        consecutiveEngineDeaths = 0
                         showConnected()
                         // Latency is cosmetic, so a failure here must not undo a
                         // verification that already succeeded on real bytes.
@@ -1306,10 +1792,36 @@ class MainActivity : Activity() {
             }
             var proof: Pair<String, Float>? = null
             var attempts = 0
+            // ECONNREFUSED extensions: the core's own reconnect loop tears its
+            // SOCKS listener down between cycles, so a failed probe during a
+            // live core means "reconnecting", not "dead". The 3.2.34 WG field
+            // log is the shape this guards against: peer throttled at 11s,
+            // core mid-retry 4s from restoring the tunnel, gate gave up at
+            // 5 refused probes and tore down a session that was coming back.
+            //
+            // 3.2.35 shipped a first cut of this that never fired: it matched
+            // "/127.0.0.1:" (colon) but Android's ConnectException reads
+            // "failed to connect to /127.0.0.1 (port 1819) ..." (no colon), so
+            // the 3.2.35 WOW field log shows the gate dying at 6 probes with
+            // zero extensions granted. The matching is now not textual at all:
+            // any probe failure while the native core still runs is a cycle of
+            // its self-healing loop. Front-end transports (Tor, SHARD, Foxy,
+            // Lantern, Psiphon) own listeners outside the core — for them a
+            // dead listener really is a dead front, so they keep the plain
+            // budget because NativeCore.isRunning() is false there.
+            var extensions = 0
             while (System.currentTimeMillis() < deadline && request == verifyRequest) {
                 attempts++
                 proof = pingAnyEndpoint()
                 if (proof != null) break
+                if (extensions < VERIFY_RECONNECT_EXTENSIONS && NativeCore.isRunning()) {
+                    extensions++
+                    ConnectionLog.record(
+                        "probe failed while native core is reconnecting — " +
+                            "extending verify patience ${extensions}/${VERIFY_RECONNECT_EXTENSIONS}"
+                    )
+                    deadline += VERIFY_RECONNECT_EXTENSION_MS
+                }
                 // The tunnel may still be settling (routes, DNS, lwIP warm-up),
                 // so retry rather than failing on the first miss.
                 Thread.sleep(VERIFY_RETRY_DELAY_MS)
@@ -1322,6 +1834,9 @@ class MainActivity : Activity() {
                 if (verified != null) {
                     ConnectionLog.record("Reachability probe passed in $attempts attempt(s) — ${verified.first}")
                     consecutiveFakeWireguard = 0
+                    consecutiveFakeLantern = 0
+                    // 3.4.21: same clean slate as the byte gate above.
+                    consecutiveEngineDeaths = 0
                     showConnected()
                     chipLatency.text = Strings.tf("Latency %s ms", verified.second.toInt())
                     // Second opinion, from inside the tunnel. A probe that rode
@@ -1423,24 +1938,139 @@ class MainActivity : Activity() {
                 consecutiveFakeWireguard = 0
                 ConnectionLog.record("Evicting cached WireGuard endpoint — will scan fresh")
                 MsnGuardVpnService.clearStaleWireguardCache(this)
-                // Do NOT advance the ladder yet: give the same rung one more
-                // try with a fresh scan before moving to MASQUE. The service
-                // already stopped; reconnect through the same protocol.
+                // Give the same protocol one more try with a fresh scan. The
+                // service already stopped; reconnect through the same protocol.
                 sessionHandler.postDelayed({
                     if (isFinishing || isDestroyed) return@postDelayed
                     connect(configJson())
                 }, 600)
                 return
             }
+        } else if (selectedProtocol == Protocol.LANTERN) {
+            // 3.4.13 field log 3.4.12: an Iran-pool session held 28 minutes,
+            // then every ir-free server went dead at once (six 'cycle
+            // exhausted' sweeps, the fresh draws carried no ir-free member
+            // either) and the watchdog dropped the tunnel — and the app just
+            // sat there showing "try another protocol". The user's ask: the
+            // app must reconnect itself, fast, onto whatever server answers.
+            // A fresh Lantern connect re-boot's the sidecar, re-draws the
+            // pool and lets auto-select pick whatever passed its probe this
+            // time — exactly the "reconnect to a healthy server" behavior.
+            // Bound the loop: after three consecutive dead-on-arrival
+            // Lantern sessions, stop and report instead of flip-flopping.
+            consecutiveFakeLantern++
+            ConnectionLog.record("Dead Lantern session $consecutiveFakeLantern/3 — reconnecting automatically")
+            if (consecutiveFakeLantern >= 3) {
+                consecutiveFakeLantern = 0
+                ConnectionLog.record("Lantern failed 3 times in a row — stopping auto-reconnect")
+                showFailure(Strings.t("Tunnel stopped passing traffic — tap the dial to reconnect"))
+                return
+            }
+            sessionHandler.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                ConnectionLog.record("Lantern: automatic reconnect after a dead session")
+                connect(configJson())
+            }, 1_200)
+            return
         } else {
             consecutiveFakeWireguard = 0
         }
-        // A rung that handshook but carried nothing is exactly the Hamrah-e-Aval
-        // WireGuard case the Auto Scan exists for, and it is the reason the ladder
-        // is driven from this screen: the service thinks that session succeeded.
-        // stopCurrent = false because the teardown above IS the disconnect.
-        if (advanceAutoScan(stopCurrent = false)) return
+        // The tunnel handshook but carried nothing (the Hamrah-e-Aval WireGuard
+        // case): the service thinks that session succeeded, so the failure is
+        // reported here. The teardown above IS the disconnect.
         showFailure(Strings.t("Tunnel handshake succeeded but no traffic passes — try another protocol"))
+    }
+
+    /**
+     * MSN 3.4.21 — mid-session Lantern engine death, from the liveness
+     * sensor ([LanternEngine.onEngineHealthVerdict]).
+     *
+     * The 2026-11-26 field log: the engine's front path died at 13:40 and the
+     * tunnel sat "connected" for 1h42m — app retries crossing the TUN read as
+     * busy traffic, so the byte-based watchdog never fired, while the engine
+     * printed its own death in plain text the whole time. Here we listen to
+     * the engine instead: tear the dead session down and reconnect at once.
+     *
+     * Safety rails, mirroring the 3.4.13 auto-reconnect exactly:
+     *  - only when the dial is CONNECTED (a CONNECTING session's errors are
+     *    the connect path's business, not ours);
+     *  - one recovery in flight ([engineRecoveryInFlight] until the sensor
+     *    is re-armed), so a burst of verdicts cannot stack reconnects;
+     *  - bounded: after 3 consecutive failed recoveries, stop and report —
+     *    the user must not be trapped in a silent loop; a manual connect
+     *    resets the counter.
+     */
+    private fun onLanternEngineDeath(reason: String) {
+        if (engineRecoveryInFlight) return
+        // A live session reads CONNECTED, or DEGRADED when a probe already
+        // painted it amber — both are a session worth recovering. Anything
+        // else (CONNECTING, FAILED, DISCONNECTED) is the connect path's
+        // business: hand the verdict back so the sensor keeps watching.
+        if (visualState != OrbitDialView.State.CONNECTED && visualState != OrbitDialView.State.DEGRADED) {
+            LanternEngine.healthVerdictHandled()
+            return
+        }
+        if (selectedProtocol != Protocol.LANTERN) {
+            LanternEngine.healthVerdictHandled()
+            return
+        }
+        engineRecoveryInFlight = true
+        val cause = when (reason) {
+            "keepalive" -> "the engine's connection went silent (no recent network activity)"
+            // 3.4.29, field log 4: a burst of `endpoint not connected` closes —
+            // the front path dropped mid-download and every open app stalled.
+            "dead-socket-burst" -> "open connections died in a burst (endpoint not connected x5 in 60s)"
+            else -> "no Lantern server could be reached (front path dead)"
+        }
+        ConnectionLog.record("Lantern: session died mid-connection — $cause. Recovering…")
+        consecutiveEngineDeaths++
+        if (consecutiveEngineDeaths >= 3) {
+            consecutiveEngineDeaths = 0
+            engineRecoveryInFlight = false
+            LanternEngine.healthVerdictHandled()
+            ConnectionLog.record("Lantern recovery failed 3 times in a row — stopping auto-recovery")
+            showFailure(Strings.t("Tunnel stopped passing traffic — tap the dial to reconnect"))
+            return
+        }
+        // The recover itself is the same path the user taps: a clean
+        // disconnect so the service tears down the dead engine, then a fresh
+        // connect — which re-boots the sidecar, re-draws the pool with the
+        // phone's own Iranian IP (no tunnel), pings, and lets auto-select
+        // land on whatever answers.
+        startService(Intent(this, MsnGuardVpnService::class.java)
+            .setAction(MsnGuardVpnService.ACTION_DISCONNECT))
+        sessionHandler.postDelayed({
+            if (isFinishing || isDestroyed) {
+                engineRecoveryInFlight = false
+                LanternEngine.healthVerdictHandled()
+                return@postDelayed
+            }
+            ConnectionLog.record("Lantern: automatic recovery reconnect ($consecutiveEngineDeaths/3)")
+            suppressNextDisconnectedPaint = true
+            connect(configJson())
+            // The connect path paints its own states; the sensor re-arms the
+            // moment the new session's log lines start flowing.
+            engineRecoveryInFlight = false
+            LanternEngine.healthVerdictHandled()
+        }, 1_200)
+    }
+
+    /**
+     * Tells the service which phase the verification gate is in so the
+     * notification row and the dial never disagree. Only ever called with the
+     * service live (these states exist solely while a session broadcasts), but
+     * guarded anyway: a service that died mid-verify must not be resurrected
+     * into a connect by a stray status intent.
+     */
+    private fun reportVerifyState(phase: String) {
+        try {
+            startService(
+                Intent(this, MsnGuardVpnService::class.java)
+                    .setAction(MsnGuardVpnService.ACTION_VERIFY_STATE)
+                    .putExtra(MsnGuardVpnService.EXTRA_VERIFY_PHASE, phase)
+            )
+        } catch (_: Exception) {
+        }
     }
 
     /** The state between handshake and proof. Keeps the dial in its CONNECTING look. */
@@ -1455,7 +2085,7 @@ class MainActivity : Activity() {
         // furniture, not information. What belongs here is live state: a small
         // LED that mirrors the dial, plus the settings entry.
         statusLed.layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
-            rightMargin = dp(8)
+            marginEnd = dp(8)
         }
         addView(statusLed, statusLed.layoutParams)
         addView(label(Strings.t("MSN-GUARD"), 13f, MUTED, TypefaceStyle.MEDIUM).apply {
@@ -1463,9 +2093,24 @@ class MainActivity : Activity() {
         })
         addView(label(appVersion(), 11f, MUTED).apply {
             setSingleLine(true)
-            setPadding(dp(5), 0, 0, 0)
+            // 3.4.27: a PHYSICAL 5dp left pad does not flip in RTL, so in
+            // Persian the version sat flush against the name (no gap) while
+            // the pad landed on the far side. marginStart flips with the
+            // layout direction — the gap sits between name and version in
+            // every locale.
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(5) }
         })
-        addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+        addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 0.25f))
+        // 3.4.31 (header-toggle): the MAIN/DNS pill takes the middle of the
+        // header. It occupies the space the full-width spacer used to own —
+        // no height or dial change, the header row is untouched otherwise.
+        // Two quarters of the free space go to the pill, one to each side, so
+        // on a narrow phone the pill yields FIRST and the title/gear keep
+        // their sizes.
+        addView(buildHeaderTabPill(), LinearLayout.LayoutParams(0, dp(30), 0.5f))
+        addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 0.25f))
         addView(ImageView(this@MainActivity).apply {
             setImageResource(R.drawable.ic_settings)
             contentDescription = "تنظیمات"
@@ -1488,6 +2133,4641 @@ class MainActivity : Activity() {
         else -> protocol.label
     }
 
+    /**
+     * The MAIN/DNS segmented pill in the header (3.4.31, header-toggle).
+     *
+     * Shape: two equal halves in one fully-rounded container, 30dp tall. NO
+     * sliding thumb — a tap flips the selected segment's fill/text in place
+     * with a 100ms alpha fade, per the request ("no sliding animation").
+     * MAIN is blue, DNS is red, both tuned to the dark Orbit palette; the
+     * unselected half is transparent with a muted label.
+     *
+     * Behaviour: MAIN shows the existing console; DNS shows the MasterDNS
+     * page (placeholder this step). The last tab is remembered across opens.
+     */
+    private fun buildHeaderTabPill(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        // Dark translucent body + hairline border, matching the console cards.
+        background = roundedBackground(
+            Sculpt.withAlpha(palette.surfaceVariant, 0.55f),
+            dp(16),
+            Sculpt.withAlpha(palette.divider, 0.9f),
+        )
+        clipToOutline = true
+
+        val selectedColorMain = 0xFF3D8BFF.toInt()      // blue segment fill
+        val selectedColorDns = 0xFFE5484D.toInt()        // red segment fill
+        val unselectedText = palette.faint
+
+        fun segment(text: String, onClick: () -> Unit): FrameLayout = FrameLayout(this@MainActivity).apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+            addView(label(Strings.t(text), 11f, unselectedText, TypefaceStyle.MEDIUM).apply {
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            })
+        }
+
+        val mainSegment = segment("MAIN") { showHomeTab(false) }
+        val dnsSegment = segment("DNS") { showHomeTab(true) }
+        mainTabSegment = mainSegment
+        dnsTabSegment = dnsSegment
+        mainTabLabel = mainSegment.getChildAt(0) as android.widget.TextView
+        dnsTabLabel = dnsSegment.getChildAt(0) as android.widget.TextView
+
+        addView(mainSegment, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        addView(dnsSegment, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+
+        // Apply the persisted/initial state without animating on first build.
+        renderHeaderTabPill(animate = false)
+    }
+
+    /** Selected/unselected paint for both pill halves. */
+    private fun renderHeaderTabPill(animate: Boolean) {
+        val dnsActive = preferences().getString(MasterDnsPageContract.PREF_KEY, MasterDnsPageContract.TAB_MAIN) == MasterDnsPageContract.TAB_DNS
+        val mainColor = 0xFF3D8BFF.toInt()
+        val dnsColor = 0xFFE5484D.toInt()
+        val unselectedText = palette.faint
+
+        // Only the OUTER corners of each half are rounded, so the fill runs
+        // flat through the seam in the middle and follows the container's
+        // pill shape at the two ends.
+        fun apply(segment: View?, textLabel: android.widget.TextView?, selected: Boolean, fillColor: Int, leftSide: Boolean) {
+            val seg = segment ?: return
+            val tv = textLabel ?: return
+            val fill = if (selected) fillColor else android.graphics.Color.TRANSPARENT
+            val r = dp(16).toFloat()
+            val radii = if (leftSide) floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+                        else floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+            seg.background = GradientDrawable().apply {
+                cornerRadii = radii
+                setColor(fill)
+            }
+            tv.setTextColor(if (selected) android.graphics.Color.WHITE else unselectedText)
+            if (animate) {
+                seg.animate().alpha(0.6f).setDuration(50).withEndAction {
+                    seg.animate().alpha(1f).setDuration(50).start()
+                }.start()
+            }
+        }
+        // In RTL the row mirrors, so "left side of the pill" is whichever
+        // segment renders first after the mirroring — pass layout direction.
+        val rtl = resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL
+        apply(mainTabSegment, mainTabLabel, !dnsActive, mainColor, leftSide = !rtl)
+        apply(dnsTabSegment, dnsTabLabel, dnsActive, dnsColor, leftSide = rtl)
+    }
+
+    /**
+     * Switch between the MAIN console and the DNS page.
+     *
+     * The DNS page is a mainRoot sibling of the console, INSERTED BETWEEN
+     * consoleScroll and the header — so the shared header (title, version,
+     * gear, and this pill) stays on top and visible on both tabs, exactly as
+     * requested. The page covers the console only; its top margin matches
+     * the console's (status-bar inset + 52dp).
+     */
+    private fun showHomeTab(dns: Boolean, animate: Boolean = true) {
+        preferences().edit()
+            .putString(MasterDnsPageContract.PREF_KEY, if (dns) MasterDnsPageContract.TAB_DNS else MasterDnsPageContract.TAB_MAIN)
+            .apply()
+        renderHeaderTabPill(animate = animate)
+        if (dns) {
+            if (masterDnsPage == null) {
+                masterDnsPage = buildMasterDnsPage()
+                // Insert BELOW the header (header is currently index 1): the
+                // DNS body covers the console but never the header row.
+                mainRoot.addView(masterDnsPage, 1, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ).apply { topMargin = dp(52) })
+                // The inset listener ran before this page existed; re-apply
+                // insets so the top margin picks up the status-bar height —
+                // same rule as consoleScroll, applied on the same listener.
+                masterDnsPage?.requestApplyInsets()
+            }
+            masterDnsPage?.visibility = View.VISIBLE
+            renderMasterDnsBar()
+            // Opening the DNS tab must not leave the exit line hidden because a
+            // country lookup was lost while another tab was up. The bar itself
+            // stays pure (no network, no thread); the restart lives here. Only
+            // when the address is known and its country is not.
+            if ((MasterDnsEngine.isRunning || SlipNetEngine.isRunning) && !verifyInFlight &&
+                coreExitCountry.isBlank() && coreExitIp.isNotBlank()
+            ) {
+                resolveExitCountry(coreExitIp)
+            }
+            // 3.4.60: the one-time DNS introduction. Posted, not called inline:
+            // the page was just added to the root and the dialog must attach to
+            // a laid-out window, not race the current layout pass.
+            masterDnsPage?.post { maybeShowDnsIntroPopup() }
+        } else {
+            masterDnsPage?.visibility = View.GONE
+        }
+    }
+
+    /** Restore the remembered tab on launch, without stealing the first frame. */
+    private fun restoreHomeTab() {
+        val dns = preferences().getString(MasterDnsPageContract.PREF_KEY, MasterDnsPageContract.TAB_MAIN) == MasterDnsPageContract.TAB_DNS
+        renderHeaderTabPill(animate = false)
+        if (dns) showHomeTab(true, animate = false)
+    }
+
+    /**
+     * 3.4.58: the profile this build carries, assembled in memory only.
+     *
+     * The pieces sit in two unrelated files, each reversed and stored out of
+     * order; the index array puts them back. Nothing is logged and nothing is
+     * written — the string lives for the length of one import call. This is
+     * concealment, not secrecy: the app has to read it, so anyone holding the
+     * APK can read it too.
+     */
+    private fun revealCarriedProfile(): String {
+        val order = Sculpt.WEAVE_ORDER
+        val pool = Sculpt.WEAVE_A + RemotePolicy.WEAVE_B
+        val slots = Array(order.size) { pool[order[it]].reversed() }
+        val raw = android.util.Base64.decode(slots.joinToString(""), android.util.Base64.DEFAULT)
+        return String(raw, Charsets.UTF_8)
+    }
+
+    /**
+     * 3.4.58: one attempt per install, on the first open of this page.
+     *
+     * The attempt runs off the UI thread, so opening DNS never waits on it. The
+     * flag is written before the attempt, so a kill mid-way cannot become a
+     * second try later. Import goes through the ordinary path — the lock still
+     * applies and the key is stored the usual way — but with no password
+     * prompt, and every outcome (refused, already present, unreadable) is
+     * silent: this must never greet anyone with a dialog or a crash.
+     */
+    private fun seedCarriedProfile() {
+        val prefs = preferences()
+        if (prefs.getBoolean(CARRY_FLAG, false)) return
+        prefs.edit().putBoolean(CARRY_FLAG, true).apply()
+        Thread({
+            try {
+                val text = revealCarriedProfile()
+                if (text.isNotEmpty() && !MasterDnsConfigs.holdsSameServer(this, text)) {
+                    MasterDnsConfigs.importShareLinks(this, text, askPassword = null)
+                }
+            } catch (_: Throwable) {
+                // Nothing to report: the first open must never fail on this.
+            }
+            runOnUiThread { rebuildMasterDnsCards() }
+        }, "carried-profile").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 3.4.58: the third entry of this page's + menu.
+     *
+     * Fetches the sheet and hands the text to the path a paste already uses —
+     * extraction, the lock, bundle passwords, duplicates and the added/failed
+     * count are all that path's, so nothing here parses a link. Off the UI
+     * thread, and one short toast however it ends.
+     */
+    private fun importMasterDnsConfigsFromInternet() {
+        Thread({
+            val text = try {
+                fetchWebSheet()
+            } catch (_: Throwable) {
+                null
+            }
+            runOnUiThread {
+                if (text.isNullOrBlank()) {
+                    toastShort(Strings.t("No configs found"))
+                    return@runOnUiThread
+                }
+                importMasterDnsLinks(text, openPage = false)
+            }
+        }, "config-sheet").apply { isDaemon = true }.start()
+    }
+
+    /** A plain GET, the same shape as [RemotePolicy]'s own fetch. */
+    private fun fetchWebSheet(): String {
+        val connection =
+            java.net.URL(WEB_SHEET_URL).openConnection() as java.net.HttpURLConnection
+        try {
+            connection.connectTimeout = 12_000
+            connection.readTimeout = 20_000
+            connection.requestMethod = "GET"
+            connection.instanceFollowRedirects = true
+            // Same reason as RemotePolicy: never leave an idle pooled connection
+            // for the Android 8 platform pool to crash on later.
+            connection.setRequestProperty("Connection", "close")
+            if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) return ""
+            return connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * The DNS page's view tree (3.4.31, header-toggle step 2). Follows the
+     * house page contract: a mainRoot child sized to the viewport, inset-aware
+     * top padding so the shared header stays visible above it, and no header
+     * of its own — the main screen's header (title/version/gear + the MAIN/DNS
+     * pill) serves both faces.
+     *
+     * Structure (mirroring the reference client's config list page):
+     *   - config cards (remark, domain, type pill, ping pill, row menu)
+     *   - an empty state with one guiding sentence + an Add button
+     *   - a bottom connect bar sharing the main screen's connection state
+     */
+    private fun buildMasterDnsPage(): View = FrameLayout(this).apply {
+        // One-time migration for installs that already carry the auto-select
+        // from before. The pref still holds the id that the old rule set, so the
+        // card would stay painted as chosen after the rule changed. Cleared once;
+        // the flag keeps a later, deliberate selection from being wiped.
+        val prefs = preferences()
+        if (!prefs.getBoolean(MASTERDNS_SELECTION_V2, false)) {
+            prefs.edit()
+                .remove(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG)
+                .putBoolean(MASTERDNS_SELECTION_V2, true)
+                .apply()
+        }
+        setBackgroundColor(palette.canvas)
+        isClickable = true
+        val scroll = ScrollView(this@MainActivity).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val content = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            // 12dp side margin: the reference card inset.
+            setPadding(dp(12), dp(12), dp(12), dp(96))
+        }
+        masterDnsCardBody = content
+        // 3.4.58: the carried profile lands here, once per install, before the
+        // first card list is drawn — so it is already in the list the first time
+        // this page opens, not one frame later.
+        seedCarriedProfile()
+        rebuildMasterDnsCards()
+        scroll.addView(content)
+        addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        addView(buildMasterDnsBottomBar(), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM,
+        ))
+        // The page's own topMargin is driven by mainRoot's inset listener —
+        // same rule as consoleScroll — so the shared header stays clear of
+        // the status bar and the body starts under it.
+    }
+
+    /** The scroll body of the DNS page; rebuilt when configs change. */
+    private var masterDnsCardBody: LinearLayout? = null
+
+    /**
+     * 3.4.82 (work 2): the two live pool cards at the top of the DNS page.
+     *
+     * WhiteDNS shows Active and Valid side by side on its Connect screen. Both
+     * numbers come from the engine's own `WD_RESOLVERS active=… standby=… valid=…`
+     * line, which [MasterDnsStats] already parses for the main screen — this page
+     * reads that same object, so there is one parser and the two screens cannot
+     * disagree. Standby is never shown: in this engine it is always empty.
+     */
+    private var masterDnsActiveCount: TextView? = null
+    private var masterDnsValidCount: TextView? = null
+
+    /** What a card reads when no DNS session is up. */
+    private val MASTERDNS_POOL_NONE = "—"
+
+    /** Rebuilds the DNS page's card list from storage. */
+    private fun rebuildMasterDnsCards() {
+        val body = masterDnsCardBody ?: return
+        body.removeAllViews()
+        // 3.4.82 (work 2): the live pool cards come first, and come back on every
+        // rebuild — this method owns the whole body, so a card added in
+        // buildMasterDnsPage() alone would vanish the first time a config was
+        // saved or deleted.
+        body.addView(masterDnsPoolCards(), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) })
+        val configs = MasterDnsConfigs.list(this)
+        val activeId = preferences().getString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, "") ?: ""
+
+        if (configs.isEmpty()) {
+            body.addView(label(
+                Strings.t("No MasterDNS configs yet — add your server's domain and key"),
+                14f, palette.muted,
+            ), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(28) })
+            body.addView(createSettingsButton(Strings.t("Add config")) {
+                editMasterDnsConfig(null)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+            ).apply { topMargin = dp(16) })
+            return
+        }
+
+        for (config in configs) {
+            body.addView(masterDnsCard(config, isActive = config.id == activeId), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+        }
+        // Paint the numbers this rebuild inherited; the 1 s traffic tick keeps
+        // them current while a session runs.
+        refreshMasterDnsResolverCards()
+    }
+
+    /**
+     * 3.4.82 (work 2): Active and Valid as two cards, side by side.
+     *
+     * Same shape as WhiteDNS's pair — a rounded surface card, a small muted
+     * label, the number under it — and the same numbers the engine prints:
+     * `valid` is a resolver whose MTU test passed (upload > 0 and download > 0),
+     * `active` one the balancer currently counts as usable, so active is always
+     * a subset of valid. Nothing here counts anything itself.
+     */
+    private fun masterDnsPoolCards(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        addView(masterDnsPoolCard(Strings.t("Active Resolvers")) { masterDnsActiveCount = it },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(8) })
+        addView(masterDnsPoolCard(Strings.t("Valid Resolvers")) { masterDnsValidCount = it },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    /** One pool card; [bind] hands back the view its number is written into. */
+    private fun masterDnsPoolCard(title: String, bind: (TextView) -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = roundedBackground(palette.surface, 16, Sculpt.withAlpha(palette.divider, 0.9f), 1)
+            addView(label(title, 12f, palette.muted, TypefaceStyle.MEDIUM))
+            addView(label(MASTERDNS_POOL_NONE, 12f, palette.ink, TypefaceStyle.MEDIUM).apply {
+                bind(this)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) })
+        }
+
+    /**
+     * Writes the live counts, or a dash when no DNS session is up.
+     *
+     * The engine prints `WD_RESOLVERS` on every pool change and once every 30 s
+     * as a heartbeat ([MasterDnsStats]' heartbeat interval), and the service's
+     * traffic tick arrives once a second, so both a change and a slowdown are on
+     * screen without a timer of this page's own. A disconnected session reads
+     * null — MasterDnsEngine.stop() resets the stats — so the cards show a dash,
+     * never a number from the session before.
+     */
+    private fun refreshMasterDnsResolverCards() {
+        val active = masterDnsActiveCount ?: return
+        val valid = masterDnsValidCount ?: return
+        val pool = if (MasterDnsEngine.isRunning) MasterDnsStats.resolvers() else null
+        active.text = pool?.active?.toString() ?: MASTERDNS_POOL_NONE
+        valid.text = pool?.valid?.toString() ?: MASTERDNS_POOL_NONE
+    }
+
+    /**
+     * One config card, PingNG-style: name (bold) with three round icon buttons
+     * on the trailing edge, the domain on its own muted line, a MasterDNS tag,
+     * and the selected card gets a bolder fill and border.
+     *
+     * No ping pill here, by design: the only number this transport can show
+     * before a connection is a resolver RTT, not tunnel latency, and it would
+     * go stale the moment the user disconnects. The bottom bar shows the real
+     * connection-test result instead.
+     */
+    private fun masterDnsCard(config: MasterDnsConfigs.Config, isActive: Boolean): View {
+        val selected = isActive
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(12), dp(14))
+            // roundedBackground() converts to pixels itself; passing dp(16)
+            // converted twice, so the card rounded to ~44dp instead of 16.
+            background = roundedBackground(
+                if (selected) Sculpt.withAlpha(palette.primary, 0.16f) else palette.surface,
+                16,
+                if (selected) palette.primary else Sculpt.withAlpha(palette.divider, 0.9f),
+                if (selected) 2 else 1,
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { selectMasterDnsConfig(config.id) }
+
+            // Row 1: name (START, bold, white) + three round icon actions (END).
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            // 3.4.51: a locked profile is MARKED, never revealed. The glyph
+            // sits beside the name and the line below reads "Locked" instead of
+            // the domain — the same shape SlipNet's own list uses.
+            if (config.isLocked) {
+                titleRow.addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_lock_24dp)
+                    setColorFilter(palette.muted)
+                    // The drawable is 24dp; this view is 16dp. CENTER would
+                    // paint it at full size and clip the glyph.
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = Strings.t("Locked")
+                }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) })
+            }
+            titleRow.addView(label(config.remark.ifBlank { "MasterDNS" }, 16f, palette.ink, TypefaceStyle.MEDIUM).apply {
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            titleRow.addView(masterDnsIconAction(R.drawable.ic_share_24dp, Strings.t("Share")) { shareMasterDnsConfig(config) })
+            titleRow.addView(masterDnsIconAction(R.drawable.ic_edit_24dp, Strings.t("Edit")) { editMasterDnsConfig(config) })
+            titleRow.addView(masterDnsIconAction(R.drawable.ic_delete_24dp, Strings.t("Delete")) { confirmDeleteMasterDnsConfig(config) })
+            addView(titleRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+
+            // Row 2: the domain, muted, the only secondary line.
+            addView(label(
+                if (config.isLocked) SlipNetLock.lockLabel(config) else config.domain,
+                13f, palette.muted,
+            ).apply {
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(3) })
+
+            // Row 3: the transport tag — the card's own engine, not the family
+            // name (3.4.48). Shape and colour stay as they were.
+            addView(masterDnsPill(MasterDnsConfigs.engineLabel(config), 0xFF2EC4C0.toInt(), 0xFF06201F.toInt()), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) })
+        }
+    }
+
+    /**
+     * A 30dp round, light-grey icon action (PingNG's compact server action).
+     * The 18dp vector sits centred; the tap target stays at least 30dp.
+     */
+    private fun masterDnsIconAction(iconRes: Int, description: String, onTap: () -> Unit): View =
+        ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(palette.muted)
+            scaleType = ImageView.ScaleType.CENTER
+            // No disc behind the glyph: the reference card's icons sit on the
+            // card itself and only the touch ripple is drawn.
+            background = circleRipple()
+            contentDescription = description
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onTap() }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }.let { icon ->
+            // The 18dp glyph is the 24dp vector with 3dp of padding per side.
+            icon.layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginStart = dp(2) }
+            icon
+        }
+
+    /** A small rounded pill with centered text — the reference card's tag style. */
+    private fun masterDnsPill(text: String, fill: Int, textColor: Int): TextView =
+        label(text, 11f, textColor, TypefaceStyle.MEDIUM).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = roundedBackground(Sculpt.withAlpha(fill, 0.85f), dp(12), fill, 1)
+        }
+
+    /** Delete asks first — a config carries a domain and a key the user typed. */
+    private fun confirmDeleteMasterDnsConfig(config: MasterDnsConfigs.Config) {
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.t("Delete"))
+            .setMessage(config.remark.ifBlank { config.domain })
+            .setNegativeButton(Strings.t("Cancel"), null)
+            .setPositiveButton(Strings.t("Delete")) { _, _ -> deleteMasterDnsConfig(config) }
+            .show()
+    }
+
+    private fun shareMasterDnsConfig(config: MasterDnsConfigs.Config) {
+        // 3.4.51: every engine shares through the Export Profile dialog, where a
+        // profile can also be LOCKED for distribution. The dialog decides between
+        // the plain link and the sealed one — SlipNet's own scheme for SlipNet
+        // profiles, the locked-profile scheme for Storm / MasterDNS / Cotten.
+        if (config.isLocked) {
+            exportLockedProfile(config)
+            return
+        }
+        showExportProfileDialog(config)
+    }
+
+    /**
+     * 3.4.51: re-export of a LOCKED profile.
+     *
+     * The owner's lock is never taken off here: the original terms ride along
+     * unchanged (same password hash, same expiry, same device binding) and the
+     * output is the sealed form only — never a plain link, never a second lock,
+     * and no password prompt. A profile whose owner disabled re-sharing yields
+     * no link at all.
+     */
+    private fun exportLockedProfile(config: MasterDnsConfigs.Config) {
+        if (!config.allowSharing) {
+            toastShort(Strings.t("This locked profile does not allow sharing"))
+            return
+        }
+        val link = if (MasterDnsConfigs.isSlipNet(config.engine)) {
+            SlipNetLink.encodeReshare(config)
+        } else {
+            MasterDnsConfigs.encodeMsnReshare(config, MasterDnsConfigs.getKey(this, config.id))
+        }
+        if (link == null) {
+            toastShort(Strings.t("Could not export this profile"))
+            return
+        }
+        copyShareText(link)
+        toastShort(Strings.t("Locked share link copied"))
+    }
+
+
+    /**
+     * 3.4.61: Save on a locked page writes everything that page shows — the
+     * resolver pair, Fast mode, Parallel MTU and the whole Advance block — and
+     * nothing else.
+     *
+     * The identity rows are not on this page at all, so they are copied from the
+     * stored record rather than read from empty fields: `copy()` carries `remark`,
+     * `domain`, `method`, `engine`, `cotten`, `slipnet` and every lock term
+     * (`isLocked`, `lockPasswordHash`, `expirationDate`, `boundDeviceId`,
+     * `allowSharing`) untouched. The SecureStore key is never rewritten here.
+     *
+     * A hidden resolver list stays hidden and stays byte-identical: the box opens
+     * empty, and an empty box must never overwrite it.
+     */
+    private fun saveLockedProfileEdits(existing: MasterDnsConfigs.Config?) {
+        existing ?: return
+        // 3.4.81: an empty or out-of-range box falls back to the default instead
+        // of refusing the save. The field is the only writer of
+        // MTU_TEST_PARALLELISM_RESOLVERS, so a value the engine cannot honour
+        // must never reach the TOML — and a save that silently keeps 50 is a
+        // better answer than one that drops every other edit on the page.
+        val parallelism = masterDnsEditorFields["mtuParallel"]?.text?.toString()?.trim()?.toIntOrNull()
+            ?.takeIf { it in 1..10000 }
+            ?: MasterDnsTuning.DEFAULT_MTU_PARALLELISM
+        MasterDnsTuning.firstInvalid(masterDnsTuningFields, masterDnsAdvanceValues)?.let { bad ->
+            toastShort(Strings.tf("Invalid value for %s", bad.key))
+            return
+        }
+        val advanced = MasterDnsTuning.render(masterDnsTuningFields, masterDnsAdvanceValues, parallelism)
+        val boxResolvers = masterDnsEditorFields["resolvers"]?.text?.toString()?.trim().orEmpty()
+        val keepHidden = existing.resolversHidden && boxResolvers.isBlank()
+        val updated = existing.copy(
+            slipnet = masterDnsSlipnet.normalized(),
+            resolvers = if (keepHidden) existing.resolvers else boxResolvers,
+            resolverSource = masterDnsResolverSource,
+            fastMode = masterDnsFastValue,
+            // 3.4.91: the row is on this page, so this save must write it —
+            // without this line the number would only ever be shown.
+            healthyResolvers = masterDnsHealthyResolvers,
+            advanced = MasterDnsEngine.filterReserved(advanced),
+            resolversHidden = existing.resolversHidden && boxResolvers.isBlank(),
+        )
+        MasterDnsConfigs.upsert(this, updated)
+        closeMasterDnsEditor()
+        rebuildMasterDnsCards()
+        toastShort(Strings.t("Saved"))
+    }
+
+    /**
+     * 3.4.51: the Locked Profile page.
+     *
+     * It is the profile editor in locked view — the same DNS controls, the same
+     * resolver group, the same Save path — because a second editor for locked
+     * profiles is exactly how the two would drift apart. What it may show is
+     * decided by two named gates, [SlipNetLock.canEditDns] and
+     * [SlipNetLock.canEditCreds]; everything else in the profile stays hidden
+     * until the admin password unlocks it.
+     */
+    private fun showLockedProfilePage(config: MasterDnsConfigs.Config) {
+        editMasterDnsConfig(config, lockedView = true)
+    }
+
+    /** Locked-profile expiry, rendered in the phone's locale (date only). */
+    private fun expireDateText(epochMillis: Long): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+            .format(java.util.Date(epochMillis))
+
+    /**
+     * 3.4.51: unlock with the admin password.
+     *
+     * The check is the stored salted hash, exactly as SlipNet verifies it. A
+     * correct password unlocks PERMANENTLY — `isLocked` and the hash are both
+     * cleared, so the profile behaves as an ordinary one from then on. A wrong
+     * one writes nothing at all.
+     */
+    private fun unlockSlipNetProfile(config: MasterDnsConfigs.Config) {
+        askPasswordDialog(
+            Strings.t("Unlock"),
+            Strings.t("Enter the profile's admin password"),
+        ) { typed ->
+            if (!SlipNetLock.verifyPassword(typed, config.lockPasswordHash)) {
+                toastShort(Strings.t("Wrong password"))
+                return@askPasswordDialog
+            }
+            MasterDnsConfigs.upsert(this, config.copy(isLocked = false, lockPasswordHash = ""))
+            closeMasterDnsEditor()
+            rebuildMasterDnsCards()
+            toastShort(Strings.t("Unlocked"))
+        }
+    }
+
+    /**
+     * 3.4.51: the Export Profile dialog, laid out like SlipNet's.
+     *
+     * With `Lock for distribution` OFF this is the old behaviour — the plain
+     * `slipnet://` link, unchanged. Turning it ON reveals the lock fields: the
+     * password is mandatory (Export stays disabled while it is empty), the
+     * resolver toggle moves the list to the hidden field, the expiry toggle
+     * takes DAYS (30 by default) and the optional device id binds the profile to
+     * one phone. The output is `slipnet-enc://` and nothing else.
+     */
+    private fun showExportProfileDialog(config: MasterDnsConfigs.Config) {
+        var lockForDistribution = false
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+
+        // One switch row: the label is a view of its own — full size, flush
+        // left, weight 1 — and the switch sits at the end of the row. It has to
+        // be split like this: dnsSwitch() scales the whole view around its
+        // centre, so a label carried inside the switch gets dragged toward the
+        // middle of the row and the toggle away from the end (3.4.56).
+        fun switchRow(
+            sw: com.google.android.material.materialswitch.MaterialSwitch,
+            title: String,
+        ): LinearLayout {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.addView(label(title, 14f, INK, TypefaceStyle.REGULAR),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(sw)
+            return row
+        }
+
+        val lockSwitch = dnsSwitch(false)
+        box.addView(switchRow(lockSwitch, Strings.t("Lock for distribution")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        fun caption(text: String): TextView = label(text, 12f, MUTED, TypefaceStyle.REGULAR)
+
+        fun outline(): com.google.android.material.textfield.TextInputLayout =
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                isHintEnabled = false
+                boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                boxStrokeColor = frameStroke(DIVIDER)
+            }
+
+        // Lock Password — mandatory; the eye is the TextInputLayout's own toggle.
+        val passwordShell = outline().apply {
+            endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+        }
+        val passwordEdit = com.google.android.material.textfield.TextInputEditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = Strings.t("Lock Password")
+        }
+        passwordShell.addView(passwordEdit)
+        section.addView(caption(Strings.t("Lock Password")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(14) })
+        section.addView(passwordShell, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) })
+
+        val hideResolversSwitch = dnsSwitch(false)
+        section.addView(switchRow(hideResolversSwitch, Strings.t("Hide DNS resolver")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(10) })
+
+        val expirationSwitch = dnsSwitch(false)
+        section.addView(switchRow(expirationSwitch, Strings.t("Set expiration")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(6) })
+
+        val daysShell = outline().apply { visibility = View.GONE }
+        val daysEdit = com.google.android.material.textfield.TextInputEditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("30")
+            hint = Strings.t("Days")
+        }
+        daysShell.addView(daysEdit)
+        section.addView(daysShell, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) })
+
+        val reshareSwitch = dnsSwitch(false)
+        section.addView(switchRow(reshareSwitch, Strings.t("Allow re-sharing")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(6) })
+
+        val deviceShell = outline()
+        val deviceEdit = com.google.android.material.textfield.TextInputEditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            hint = Strings.t("Target Device ID (optional)")
+        }
+        deviceShell.addView(deviceEdit)
+        section.addView(caption(Strings.t("Target Device ID (optional)")), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(12) })
+        section.addView(deviceShell, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) })
+        section.addView(label(
+            Strings.t("Device ID can be found in Settings on the target device"),
+            11f, MUTED,
+        ), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) })
+
+        box.addView(section, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val scrollHost = ScrollView(this).apply { addView(box) }
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(Strings.t("Export Profile"))
+            .setView(scrollHost)
+            .setNegativeButton(Strings.t("Cancel"), null)
+            .setPositiveButton(Strings.t("Export"), null)
+            .create()
+
+        dialog.setOnShowListener {
+            val exportButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            fun refresh() {
+                // SlipNet's own gate: a locked export needs a password.
+                exportButton.isEnabled = !lockForDistribution || passwordEdit.text.toString().isNotBlank()
+            }
+            lockSwitch.setOnCheckedChangeListener { _, on ->
+                lockForDistribution = on
+                section.visibility = if (on) View.VISIBLE else View.GONE
+                refresh()
+            }
+            expirationSwitch.setOnCheckedChangeListener { _, on ->
+                daysShell.visibility = if (on) View.VISIBLE else View.GONE
+            }
+            passwordEdit.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) = refresh()
+            })
+            refresh()
+
+            exportButton.setOnClickListener {
+                val link = if (!lockForDistribution) {
+                    MasterDnsConfigs.exportLink(this, config)
+                } else {
+                    val bound = deviceEdit.text.toString().trim()
+                    if (bound.isNotEmpty() && !SlipNetLock.isDeviceIdShaped(bound)) {
+                        toastShort(Strings.t("Enter the 16-character device ID"))
+                        return@setOnClickListener
+                    }
+                    val days = if (expirationSwitch.isChecked) daysEdit.text.toString().toIntOrNull() ?: 0 else 0
+                    if (expirationSwitch.isChecked && days <= 0) {
+                        toastShort(Strings.t("Days must be 1 or more"))
+                        return@setOnClickListener
+                    }
+                    if (MasterDnsConfigs.isSlipNet(config.engine)) {
+                        SlipNetLink.encodeLocked(
+                            config = config,
+                            password = passwordEdit.text.toString(),
+                            hideResolvers = hideResolversSwitch.isChecked,
+                            expirationDays = days,
+                            allowResharing = reshareSwitch.isChecked,
+                            boundDeviceId = bound,
+                        )
+                    } else {
+                        // 3.4.51: Storm / MasterDNS / Cotten seal the plain engine
+                        // link under MSN's own key. SlipNet could never open it.
+                        MasterDnsConfigs.encodeMsnLocked(
+                            config = config,
+                            key = MasterDnsConfigs.getKey(this, config.id),
+                            password = passwordEdit.text.toString(),
+                            expirationDays = days,
+                            allowResharing = reshareSwitch.isChecked,
+                            boundDeviceId = bound,
+                            hideResolvers = hideResolversSwitch.isChecked,
+                        )
+                    }
+                }
+                if (link == null) {
+                    toastShort(Strings.t("Could not export this profile"))
+                    return@setOnClickListener
+                }
+                copyShareText(link)
+                dialog.dismiss()
+                toastShort(Strings.t("Share link copied"))
+            }
+        }
+        dialog.show()
+    }
+
+    /** One line of pasteboard for a share link; the log never sees it. */
+    private fun copyShareText(link: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("MasterDNS", link))
+    }
+
+    /**
+     * The one password prompt both flows use: Unlock, and a bundle import.
+     *
+     * The dialog returns the typed string and forgets it; nothing here writes a
+     * password anywhere — the field is a `textPassword` box with the platform's
+     * own show/hide toggle.
+     */
+    private fun askPasswordDialog(title: String, message: String, onOk: (String) -> Unit) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val shell = com.google.android.material.textfield.TextInputLayout(this).apply {
+            boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+            endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+        }
+        val edit = com.google.android.material.textfield.TextInputEditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = message
+            // "Enter the profile's admin password" is longer than the dialog is
+            // wide at the default 14sp and came out as "Enter the profile's ad…".
+            // The sentence stays as it is; the type gets smaller.
+            textSize = 12f
+        }
+        shell.addView(edit)
+        box.addView(shell)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(box)
+            .setNegativeButton(Strings.t("Cancel"), null)
+            .setPositiveButton(Strings.t("OK"), null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val typed = edit.text.toString()
+                if (typed.isEmpty()) return@setOnClickListener
+                dialog.dismiss()
+                onOk(typed)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun deleteMasterDnsConfig(config: MasterDnsConfigs.Config) {
+        MasterDnsConfigs.delete(this, config.id)
+        // Never leave a deleted config selected.
+        if ((preferences().getString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, "") ?: "") == config.id) {
+            preferences().edit().remove(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG).apply()
+        }
+        rebuildMasterDnsCards()
+    }
+
+    private fun selectMasterDnsConfig(id: String) {
+        // Selecting a card IS selecting the transport: the play button on this
+        // page and the dial on MAIN both connect with whatever protocol the
+        // rail says, so the card must set it — exactly like tapping a rail cell.
+        updateConnectionMode(Protocol.MASTERDNS)
+        preferences().edit()
+            .putString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, id)
+            .apply()
+        rebuildMasterDnsCards()
+    }
+
+    /**
+     * The bottom connect bar. Three faces, one state machine:
+     *   CONNECTED   -> green dot,  "Connected",     stop icon  (+ result line)
+     *   CONNECTING  -> red dot,    "Connecting…",   play icon  (no spin)
+     *   otherwise   -> red dot,    "Not connected", play icon
+     *
+     * "Connected" waits for the real verification gate (beginVerification):
+     * a tunnel that is up but still being proven shows "Connecting…", never
+     * "Not connected", because the user did press connect. The state is the
+     * same [visualState] the MAIN dial reads, and the button routes to the same
+     * [toggleTunnel] — no second connection path.
+     */
+    /**
+     * The DNS page's bar, shaped like the reference: one row padded 10dp/6dp,
+     * a 64dp status surface taking the free width, a 48dp add button and the
+     * 56dp round connect button beside it — not inside it. The surface sets the
+     * height (64 + 2*6 = 76dp), so shrinking the dial does not shrink the bar.
+     */
+    private fun buildMasterDnsBottomBar(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        // roundedBackground() dp()s the radius; 26 here is 26dp of corner.
+        background = roundedBackground(palette.surface, 26, Sculpt.withAlpha(palette.divider, 0.9f))
+        // The reference lifts only the bar and the round button.
+        elevation = dp(8).toFloat()
+
+        // Status surface: dot + two text lines. It owns the click (the
+        // connection test), so a tap beside the round button does not connect.
+        val surface = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            setPadding(dp(12), dp(6), dp(10), dp(6))
+            background = roundedBackground(
+                Sculpt.withAlpha(palette.surfaceVariant, 0.55f), 26, android.graphics.Color.TRANSPARENT,
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onMasterDnsBarInfoTapped() }
+        }
+
+        // 28dp footprint, 14dp core (see statusDot).
+        masterDnsBarDot = View(this@MainActivity)
+        surface.addView(masterDnsBarDot, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
+
+        // Status text and the connection-test line share one column.
+        val column = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        masterDnsBarStatus = label(Strings.t("Not connected"), 12f, palette.ink, TypefaceStyle.MEDIUM)
+        column.addView(masterDnsBarStatus)
+        masterDnsBarInfo = label("", 11f, palette.muted).apply {
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        column.addView(masterDnsBarInfo, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(1) })
+        surface.addView(column, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        addView(surface, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        // Add config: a real 48dp icon button with the 24dp plus glyph, not a
+        // 22sp character in a 36x40 box.
+        val add = ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_add_24dp)
+            setColorFilter(palette.ink)
+            scaleType = ImageView.ScaleType.CENTER
+            background = circleRipple()
+            contentDescription = Strings.t("Add config")
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showMasterDnsAddSheet(this) }
+        }
+        addView(add, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+
+        // The round play/stop button. The glyph is swapped instantly; the only
+        // movement is a transform spin while the bar is starting up (3.4.49) —
+        // see setMasterDnsBarSpinning(), which owns start/stop and the stop
+        // conditions. The background is a circle, so spinning it changes nothing.
+        masterDnsBarButton = ImageView(this@MainActivity).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setColorFilter(android.graphics.Color.WHITE)
+            background = roundedBackground(palette.primary, 999, android.graphics.Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = true
+            // 56dp with 16dp padding leaves the same 24dp icon area the 64dp
+            // circle had, so the glyph inside does not change size.
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setOnClickListener { onMasterDnsDialTapped() }
+        }
+        addView(masterDnsBarButton, LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginStart = dp(8) })
+
+        // 3.4.49: switching tabs detaches this bar. The spin is a view animator,
+        // so it would happily keep turning off-screen; stop it on detach.
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                val button = masterDnsBarButton ?: return
+                setMasterDnsBarSpinning(false, button)
+            }
+        })
+    }
+
+    /** 3.4.49: one DNS bar row — what it says, and whether the button spins. */
+    private data class BarRow(
+        val label: String,
+        val dotColor: Int,
+        val icon: Int,
+        val spinning: Boolean,
+    )
+
+    /**
+     * 3.4.49: the one spin animator for the DNS bar button.
+     *
+     * A transform rotation of the existing ImageView — ViewPropertyAnimator on
+     * `rotation` (API 12) over a single shared ObjectAnimator, linear 0..360 in
+     * 1s, repeat infinite. Nothing is redrawn per frame: the vector is rasterised
+     * once and the view's matrix is rotated, so this is cheap on API 26 and needs
+     * no new dependency, drawable or custom onDraw.
+     */
+    private var masterDnsBarSpin: ObjectAnimator? = null
+    private var masterDnsBarSpinView: ImageView? = null
+
+    private var masterDnsBarDot: View? = null
+    private var masterDnsBarStatus: TextView? = null
+    private var masterDnsBarInfo: TextView? = null
+    private var masterDnsBarButton: ImageView? = null
+
+    /**
+     * Set when the DNS dial's tap was only the first half of a transport swap:
+     * another tunnel had to stop before MasterDNS could start. The DISCONNECTED
+     * broadcast clears it and runs the connect.
+     */
+    @Volatile private var masterDnsSwitchPending: Boolean = false
+
+    /** Generation of the pending swap; a stale timeout must not clear a newer one. */
+    @Volatile private var masterDnsSwitchSeq: Int = 0
+
+    /** Marker for the one-time "nothing is selected" migration of the DNS page. */
+    private val MASTERDNS_SELECTION_V2 = "masterdns_selection_v2"
+
+    /**
+     * The DNS bar's round button.
+     *
+     * It owns the MasterDNS tunnel only. Calling toggleTunnel() here was wrong:
+     * that function's stop branch disconnects the MAIN session and returns, so
+     * a tap while MAIN was up stopped MAIN and went no further. The three cases
+     * below reuse the existing disconnect and connect paths — no new engine
+     * logic, and the service's currentProtocol still decides what stops.
+     */
+    private fun onMasterDnsDialTapped() {
+        // Gate on the config id, before any branch. selectedProtocol alone is not
+        // enough: updateConnectionMode persists it in DEFAULT_PROTOCOL, so it can
+        // still say MASTERDNS after the config is gone. With no config the else
+        // branch would hand the tap to toggleTunnel(), which dials MAIN — and a
+        // tap during MAIN would stop MAIN and come back to dial it again.
+        val activeConfigId = preferences().getString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, "") ?: ""
+        if (activeConfigId.isBlank()) {
+            toastShort(Strings.t("Select a MasterDNS config first"))
+            return
+        }
+        // The pref and the protocol are two different states written by two
+        // different actions: tapping a card sets both, tapping a rail cell on MAIN
+        // moves only the protocol. So a remembered config with the rail on Lantern
+        // is normal, and without this line the else branch below hands the tap to
+        // toggleTunnel(), which dials whatever the rail says — Lantern, from the
+        // DNS page. A card that is visibly selected must dial DNS, so re-assert
+        // the transport. Not a stricter gate with a toast: the card looks chosen
+        // (its colour reads the pref), so "select a config first" would be a lie.
+        if (selectedProtocol != Protocol.MASTERDNS) {
+            updateConnectionMode(Protocol.MASTERDNS)
+        }
+        // 3.4.51: the SlipNet engines are the same transport from the UI's point
+        // of view, so every "is DNS up" read covers both.
+        val dnsRunning = MasterDnsEngine.isRunning || SlipNetEngine.isRunning
+        val dnsSelected = selectedProtocol == Protocol.MASTERDNS
+        val busy = TunnelStatus.isActive() || visualState == OrbitDialView.State.CONNECTING
+        when {
+            // DNS is up, or still coming up under the DNS protocol: stop it.
+            dnsRunning || (dnsSelected && busy) -> {
+                masterDnsSwitchPending = false
+                masterDnsSwitchSeq++
+                stopForMasterDnsDial()
+            }
+            // Another transport is up or on its way: stop it, then come back
+            // here on the DISCONNECTED broadcast to connect DNS.
+            busy -> {
+                masterDnsSwitchPending = true
+                val seq = ++masterDnsSwitchSeq
+                // The DISCONNECTED broadcast normally lands in a second or two.
+                // If it never does (dead service, lost broadcast, recreated
+                // activity) the pending flag would hold the bar on "Connecting…"
+                // forever, so it expires on its own. The generation check keeps a
+                // stale expiry from clearing a swap the user started since.
+                window.decorView.postDelayed({
+                    if (masterDnsSwitchSeq == seq && masterDnsSwitchPending) {
+                        masterDnsSwitchPending = false
+                        renderMasterDnsBar()
+                    }
+                }, 10_000)
+                stopForMasterDnsDial()
+            }
+            // Nothing is running: the ordinary connect path already dials
+            // whatever the rail says, and picking a DNS card set MASTERDNS.
+            else -> {
+                masterDnsSwitchPending = false
+                masterDnsSwitchSeq++
+                toggleTunnel()
+            }
+        }
+    }
+
+    private fun stopForMasterDnsDial() = disconnectTunnelFromUi()
+
+    /**
+     * 3.4.48: the label of the DNS engine the active config runs.
+     *
+     * Reads the same active id the card list marks as selected, so the name on
+     * MAIN is the name of the card the user picked; no config at all still means
+     * Storm, because that is what connecting would start.
+     */
+    private fun activeDnsEngineLabel(): String {
+        val activeId = preferences().getString(MsnGuardVpnService.MASTERDNS_ACTIVE_CONFIG, "").orEmpty()
+        val configs = MasterDnsConfigs.list(this)
+        val active = configs.firstOrNull { it.id == activeId } ?: configs.firstOrNull()
+        return MasterDnsConfigs.engineLabel(active)
+    }
+
+    /**
+     * 3.4.48: what MAIN should call the transport that is running.
+     *
+     * Every text that names the transport goes through here — the detail line,
+     * the protocol chip, the "starting" line — so a DNS session says StormDNS or
+     * CottenDNS while the eight MAIN methods keep their own labels untouched.
+     */
+    private fun transportLabel(forProtocol: Protocol = selectedProtocol): String =
+        if (forProtocol == Protocol.MASTERDNS) activeDnsEngineLabel() else forProtocol.label
+
+    /**
+     * Repaints the DNS bar from the shared connection state. Called on every
+     * connection state change (see renderStatusLed), so the bar cannot drift
+     * from the MAIN dial.
+     */
+    private fun renderMasterDnsBar() {
+        val status = masterDnsBarStatus ?: return
+        val dot = masterDnsBarDot ?: return
+        val button = masterDnsBarButton ?: return
+        val info = masterDnsBarInfo ?: return
+
+        // This bar speaks for the MasterDNS tunnel and nothing else.
+        //
+        // It used to read the shared visualState, which is not transport-aware:
+        // showConnected paints CONNECTED for whichever transport came up, and
+        // the service sends STATUS_CONNECTED for MasterDNS through the same
+        // channel. So a MAIN session made this bar say "Connected" with a stop
+        // square. The engine process is the only DNS-owned fact, so that is what
+        // it reads now. The relationship is deliberately one-way: DNS shows up
+        // on MAIN (showConnectionProgress / showConnected / beginVerification
+        // are untouched), but MAIN never shows up here.
+        val dnsRunning = MasterDnsEngine.isRunning || SlipNetEngine.isRunning
+        val dnsSelected = selectedProtocol == Protocol.MASTERDNS
+        // 3.4.48: a live process is NOT a connected session. The engine is
+        // spawned before the service sends STATUS_CONNECTED and before the
+        // verification gate closes, so through the whole resolver scan
+        // "!verifyInFlight" was true while the dial still said CONNECTING — and
+        // the bar claimed Connected first. The dial owns the verdict (only
+        // showConnected()/showDegraded() set CONNECTED/DEGRADED, and only after
+        // verification), so the bar mirrors that instead of inferring its own.
+        val sessionConnected = dnsRunning && (
+            visualState == OrbitDialView.State.CONNECTED ||
+                visualState == OrbitDialView.State.DEGRADED
+            )
+        val verifying = dnsRunning && verifyInFlight
+        // The engine is started by the service after the TUN is up, so between
+        // the tap and process?.isAlive there is a window where dnsRunning is
+        // still false; visualState CONNECTING covers it while DNS is selected.
+        // masterDnsSwitchPending covers the swap window the tap opened: MAIN is
+        // down, the DNS connect has not been issued yet, so neither dnsRunning
+        // nor CONNECTING is true and the bar would flash "Not connected".
+        val connecting = (dnsRunning && visualState == OrbitDialView.State.CONNECTING) ||
+            (dnsSelected && (visualState == OrbitDialView.State.CONNECTING || masterDnsSwitchPending))
+
+        // Verifying sits above the plain start window on purpose: during the
+        // resolver scan both are true, and the scan is the more specific truth.
+        // Every row that is not idle shows the stop square: while starting it is
+        // a stop square that spins (cancel is exactly what a tap does), and when
+        // up it is the same square standing still. Only the idle row is a play
+        // triangle on the primary colour.
+        val row = when {
+            sessionConnected -> BarRow(Strings.t("Connected"), connected, R.drawable.ic_stop_24dp, false)
+            verifying -> BarRow(Strings.t("Verifying…"), palette.danger, R.drawable.ic_stop_24dp, true)
+            connecting -> BarRow(Strings.t("Connecting…"), palette.danger, R.drawable.ic_stop_24dp, true)
+            else -> BarRow(Strings.t("Not connected"), palette.danger, R.drawable.ic_play_24dp, false)
+        }
+        val label = row.label
+        // 3.4.71: while a DNS connect is scanning, the live numbers ride on this
+        // same row — `Connecting… · Scanning resolvers 16 / 7629 · 8 healthy` —
+        // and MAIN prints the identical string. A session with no counts yet
+        // keeps the plain word (never "0 / 0").
+        // 3.4.86: in proxy mode the engine scans after the session is Connected,
+        // so the numbers stay on the Connected row until the scan settles
+        // instead of vanishing the moment the s0 listener answers.
+        val proxyScanLive =
+            sessionConnected && TunnelStatus.isProxyMode && !dnsScanFinished()
+        val shownLabel =
+            if (verifying || connecting || proxyScanLive) (dnsScanLabelLine() ?: label) else label
+        val dotColor = row.dotColor
+        val icon = row.icon
+        val spinning = row.spinning
+        status.text = shownLabel
+        dot.background = statusDot(dotColor)
+        button.setImageResource(icon)
+        // Red for the whole session, primary only when idle — the same danger
+        // accent the app already uses for stop and failure. Painted on a state
+        // change only, so it is not a per-frame cost.
+        button.background = roundedBackground(
+            if (sessionConnected || spinning) palette.danger else palette.primary,
+            999, android.graphics.Color.TRANSPARENT,
+        )
+        // The spin is driven by this bar's own rows alone — not by the MAIN dial,
+        // not by the engine process. Leaving Connecting/Verifying stops it.
+        setMasterDnsBarSpinning(spinning, button)
+
+        // The info line is the exit, the same pair MAIN's exit card shows: flag,
+        // then address. It is read from the values MAIN already measures — the
+        // service's core-measured IP and the activity's resolved country — so
+        // nothing new is looked up here. When either is missing the line is
+        // hidden rather than showing a guess (IpFormatter.flag() falls back to
+        // the globe for anything it cannot place).
+        if (sessionConnected) {
+            val ip = MsnGuardVpnService.lastMeasuredExitIp().ifBlank { coreExitIp }
+            val country = coreExitCountry
+            val unavailable = ip.isBlank() || ip == Strings.t("IP unavailable") ||
+                !IpFormatter.isRealCountry(country)
+            if (unavailable) {
+                info.visibility = View.GONE
+            } else {
+                info.text = "${IpFormatter.flag(country)} ${IpFormatter.fit(ip).text}"
+                info.visibility = View.VISIBLE
+            }
+        } else {
+            info.visibility = View.GONE
+        }
+    }
+
+    /**
+     * 3.4.49: starts or stops the bar button's spin.
+     *
+     * Started only while this bar's own row is Connecting… or Verifying…, and
+     * stopped the moment it leaves them — including on error and disconnect —
+     * with `rotation` put back to 0 so the square never freezes at an angle.
+     *
+     * Stopping is idempotent and starting while it already runs is a no-op, so
+     * a state flapping between two rows cannot stack two animators on the view.
+     * Linear on purpose: a stop square that eases in and out reads as a pulse,
+     * and the point here is "still working", not decoration.
+     */
+    private fun setMasterDnsBarSpinning(spinning: Boolean, view: ImageView) {
+        if (!spinning) {
+            masterDnsBarSpin?.cancel()
+            masterDnsBarSpin = null
+            masterDnsBarSpinView = null
+            view.rotation = 0f
+            return
+        }
+        // A rebuilt bar brings a new ImageView. Reusing the old animator would
+        // leave the new square frozen, so only the same view may keep spinning.
+        val running = masterDnsBarSpin
+        if (running != null && running.isStarted && masterDnsBarSpinView === view) return
+        if (running != null) {
+            running.cancel()
+            masterDnsBarSpin = null
+        }
+        val animator = ObjectAnimator.ofFloat(view, View.ROTATION, 0f, 360f).apply {
+            // One turn per second, constant speed, forever — View.rotation is a
+            // transform, so this rotates the rasterised vector instead of
+            // redrawing it every frame.
+            duration = 1000L
+            interpolator = LinearInterpolator()
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            repeatMode = android.animation.ValueAnimator.RESTART
+        }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (masterDnsBarSpin === animation) {
+                    masterDnsBarSpin = null
+                    masterDnsBarSpinView = null
+                }
+                view.rotation = 0f
+            }
+        })
+        masterDnsBarSpin = animator
+        masterDnsBarSpinView = view
+        animator.start()
+    }
+
+    /**
+     * Runs the connection test on tap while connected: one request through the
+     * tunnel via the same [pingAnyEndpoint] the MAIN page uses, then shows the
+     * measured time and the exit IP. Nothing runs while disconnected.
+     */
+    private fun onMasterDnsBarInfoTapped() {
+        // Gated on the engine, like the bar itself: otherwise tapping the DNS
+        // bar while MAIN is up ran the probe through the MAIN tunnel and
+        // reported its result on the DNS bar.
+        if (!MasterDnsEngine.isRunning && !SlipNetEngine.isRunning) return
+        if (verifyInFlight) return
+        Thread {
+            val result = pingAnyEndpoint()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // The result is a one-shot message, so it is a toast. The info
+                // line is reserved for the exit address above.
+                toastShort(if (result != null) {
+                    Strings.tf("Connection succeeded in %s ms", result.second.toLong())
+                } else {
+                    Strings.t("Connection failed")
+                })
+                renderMasterDnsBar()
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * The config editor — add (null) or edit (existing). A house-style page:
+     * back button + title, one card per field, Save at the bottom. Fields per
+     * the request: remark, domain, encryption key, method (0-5), resolvers
+     * (prefilled from the bundled default), Fast mode, advanced TOML.
+     */
+    private var masterDnsEditorPage: View? = null
+    private var masterDnsEditorFields: MutableMap<String, EditText> = mutableMapOf()
+
+    /**
+     * 3.4.64: run when the editor page is replaced, so what the page
+     * registered — its scan-event receiver — is released with it.
+     */
+    private var masterDnsEditorCleanup: (() -> Unit)? = null
+
+    /** The tuning base, parsed once: ~74 fields read and compiled from assets. */
+    private val masterDnsTuningFields: List<MasterDnsTuning.Field> by lazy {
+        MasterDnsTuning.parse(
+            assets.open(MasterDnsTuning.TUNING_BASE_ASSET).bufferedReader().use { it.readText() },
+        )
+    }
+
+    private fun editMasterDnsConfig(
+        existing: MasterDnsConfigs.Config?,
+        prefillResolvers: String? = null,
+        /**
+         * 3.4.51: the LOCKED profile's page is this same editor in locked view.
+         *
+         * Reimplementing the DNS block for it would have meant two sets of
+         * resolver controls that could disagree — the prompt is explicit that
+         * the existing ones are reused. So the page comes from here, and this
+         * flag decides what is built and what is left out.
+         */
+        lockedView: Boolean = false,
+    ) {
+        // 3.4.51 red line: a locked profile is NOT editable and never opened as
+        // one. Until the admin password unlocks it, the page it opens offers the
+        // locked view below — its terms, its DNS rows, Unlock and Delete — and
+        // never the rest of the editor.
+        if (existing != null && existing.isLocked && !lockedView) {
+            showLockedProfilePage(existing)
+            return
+        }
+        // 3.4.61: a locked page no longer asks the engine family what may be
+        // edited — every engine hides the same five identity rows (DNS engine,
+        // Remark, Domain, Encryption key, Method) and leaves Fast, Parallel MTU,
+        // Advance and the resolver group live. Credentials keep their own gate,
+        // because only some SlipNet modes have a credential pair at all.
+        val lockedCreds = lockedView && existing != null && SlipNetLock.canEditCreds(existing)
+        masterDnsEditorPage?.let(pageHost::removeView)
+        // The previous editor's receiver must not outlive its page.
+        masterDnsEditorCleanup?.invoke()
+        masterDnsEditorCleanup = null
+        masterDnsEditorFields = mutableMapOf()
+        masterDnsAdvanceValues = mutableMapOf()
+        // The previous editor's hooks point at a detached page.
+        masterDnsProfileRefresh = null
+        masterDnsAdvanceRebuild = null
+        masterDnsProfileDropdown = null
+        rebuildCottenSection = null
+        masterDnsCottenNumberFields.clear()
+        masterDnsMethodValue = existing?.method ?: 1
+        // An import is the user's own list, so it always opens as Custom.
+        masterDnsResolverSource = if (!prefillResolvers.isNullOrBlank()) {
+            MasterDnsResolvers.SOURCE_CUSTOM
+        } else {
+            MasterDnsResolvers.normalize(existing?.resolverSource, existing?.resolvers.orEmpty())
+        }
+        masterDnsEditorExisting = existing
+
+        val page = FrameLayout(this).apply {
+            setBackgroundColor(CANVAS)
+            isClickable = true
+        }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(24))
+        }
+
+        // Header: back + title. A locked profile gets its own header — the lock
+        // glyph, its title, and Save in the top bar (the only action it has).
+        if (lockedView) {
+            content.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(createHeaderBackButton { closeMasterDnsEditor() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_lock_24dp)
+                    setColorFilter(MUTED)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(2) })
+                addView(label(Strings.t("Locked Profile"), 20f, INK, TypefaceStyle.MEDIUM).apply {
+                    setPaddingRelative(dp(6), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (lockedView) {
+                    addView(label(Strings.t("Save"), 15f, primary, TypefaceStyle.MEDIUM).apply {
+                        isClickable = true
+                        isFocusable = true
+                        setPadding(dp(14), dp(10), dp(14), dp(10))
+                        setOnClickListener { saveLockedProfileEdits(existing) }
+                    })
+                }
+            })
+        } else {
+            content.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(createHeaderBackButton { closeMasterDnsEditor() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                addView(label(
+                    if (existing == null) Strings.t("Add config") else Strings.t("Edit config"),
+                    20f, INK, TypefaceStyle.MEDIUM,
+                ).apply { setPaddingRelative(dp(4), 0, 0, 0) })
+            })
+        }
+
+        // Basic / Advance segmented tabs. Only one body is visible at a time.
+        val basicBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val advanceBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val basicTab = masterDnsTabButton(Strings.t("Basic Setting"))
+        val advanceTab = masterDnsTabButton(Strings.t("Advance Setting"))
+        // Filled in once the Advance builder exists further down; a tap that
+        // arrives before the deferred build runs builds the tab synchronously.
+        var ensureAdvanceBuilt: () -> Unit = {}
+
+        fun select(basic: Boolean) {
+            basicBody.visibility = if (basic) View.VISIBLE else View.GONE
+            advanceBody.visibility = if (basic) View.GONE else View.VISIBLE
+            masterDnsStyleTab(basicTab, basic)
+            masterDnsStyleTab(advanceTab, !basic)
+            if (!basic) ensureAdvanceBuilt()
+        }
+        basicTab.setOnClickListener { select(true) }
+        advanceTab.setOnClickListener { select(false) }
+        // Plain TabRow: the selected tab is marked by a 2dp underline, not by a
+        // coloured pill. A hairline runs the full width underneath.
+        // 3.4.61: a locked profile has both tabs. Only its identity is hidden;
+        // Fast, Parallel MTU and every Advance row are the owner's to change.
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(basicTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(advanceTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(14) })
+        content.addView(View(this).apply { setBackgroundColor(DIVIDER) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+        select(true)
+
+        // ---- Basic tab ----
+
+        /**
+         * A caption that always sits ABOVE the box.
+         *
+         * The previous editor set a TextInputLayout hint AND an EditText hint,
+         * so an empty field drew two labels on top of each other and read as
+         * if it were filled — which is how Save came to reject a Remark that
+         * only ever held a hint. One caption, outside the box, cannot do that.
+         */
+        fun caption(text: String): TextView = label(text, 12f, MUTED, TypefaceStyle.REGULAR)
+
+        /** Caption + control: the layout every field on both tabs now shares. */
+        fun group(title: String, control: View, gapDp: Int = 12): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(gapDp), 0, 0)
+                addView(caption(title))
+                addView(control, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4) })
+            }
+
+        /** The bare outline box: 8dp corners, no hint, no extra chrome. */
+        fun outline(): com.google.android.material.textfield.TextInputLayout =
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                isHintEnabled = false
+                boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                // 3.4.86: black in Light — this is the Basic-tab box and the box
+                // field() hands the editor here. Dark keeps the fallback.
+                boxStrokeColor = dnsBoxStroke(DIVIDER)
+            }
+
+        /**
+         * Every Basic-tab row that the engine decides the POSITION of.
+         *
+         * The order is not fixed: the eight SlipNet modes read Remark and
+         * Domain at the top and the resolver group in the middle, while
+         * Storm/Cotten keep their original order. Building the rows once and
+         * re-adding the SAME views (never a second copy) is what lets the
+         * order change without losing anything typed.
+         */
+        val rowViews = LinkedHashMap<String, LinearLayout>()
+
+        fun field(
+            key: String, title: String, initial: String,
+            inputType: Int, multiline: Boolean = false,
+            host: LinearLayout = basicBody,
+            ltr: Boolean = false,
+        ): com.google.android.material.textfield.TextInputEditText {
+            val box = outline()
+            val edit = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                setText(initial)
+                setTextColor(INK)
+                textSize = 14f
+                this.inputType = inputType
+                if (multiline) {
+                    minLines = 3
+                    gravity = Gravity.TOP or Gravity.START
+                } else setSingleLine(true)
+                // RTL: a box that holds only IPs, keys or numbers is LTR
+                // content. On a Persian page its start resolves to the right
+                // edge and every line hugged the wrong side; Remark and Domain
+                // are left alone because a remark is written in Persian.
+                if (ltr) {
+                    textDirection = android.view.View.TEXT_DIRECTION_LTR
+                    gravity = (if (multiline) Gravity.TOP else Gravity.CENTER_VERTICAL) or Gravity.LEFT
+                }
+            }
+            box.addView(edit)
+            masterDnsEditorFields[key] = edit
+            // Any edit to a Basic field can move the derived profile.
+            if (key == "mtuParallel") {
+                edit.addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                        masterDnsProfileRefresh?.invoke()
+                    }
+                    override fun afterTextChanged(s: android.text.Editable?) {}
+                })
+            }
+            val row = group(title, box)
+            // A legacyHost field stays where its container puts it; everything
+            // else is parked for applyBasicRows, which owns the order.
+            if (host === basicBody) rowViews[key] = row else host.addView(row)
+            return edit
+        }
+
+        // DNS engine (3.4.46): the first field of the Basic tab. Choosing an
+        // engine rebuilds only the section below it, so the form stays open and
+        // nothing typed above is lost. The other engine's settings are kept.
+        // 3.4.51: a NEW profile opens on MasterDNS (row 0). It is the same
+        // client as StormDNS, so an untouched dropdown saves engine="masterdns"
+        // and behaves exactly like a StormDNS profile — only the label differs.
+        masterDnsEngineValue = existing?.engine ?: MasterDnsConfigs.ENGINE_MASTERDNS
+        // 3.4.90: a new profile opens on the default (8), an existing one on what
+        // it stored — the same rule every other Basic row follows.
+        masterDnsHealthyResolvers =
+            existing?.healthyResolvers ?: MasterDnsConfigs.HEALTHY_RESOLVERS_DEFAULT
+        masterDnsCotten = existing?.cotten ?: CottenDnsSettings.DEFAULTS
+        masterDnsSlipnet = existing?.slipnet ?: SlipNetSettings.DEFAULTS
+        masterDnsCottenNumberFields.clear()
+        // 3.4.51: the dropdown carries eleven rows — ten engine ids plus the
+        // MasterDNS alias, which is the same client as StormDNS. The label
+        // comes from the engine id so a new mode never needs a second list
+        // kept in sync here.
+        val engineLabels = MasterDnsConfigs.engines.map { MasterDnsConfigs.engineLabelFor(it) }
+        val engineBox = masterDnsDropdown(
+            engineLabels,
+            MasterDnsConfigs.engines.indexOf(masterDnsEngineValue).coerceAtLeast(0),
+        ) { pos ->
+            val chosen = MasterDnsConfigs.engines.getOrElse(pos) { MasterDnsConfigs.ENGINE_STORM }
+            if (chosen != masterDnsEngineValue) {
+                masterDnsEngineValue = chosen
+                basicBody.post { rebuildCottenSection?.invoke() }
+            }
+        }
+        // The engine row leads both orders; it is only re-added, never rebuilt.
+        val engineRow = group(Strings.t("DNS engine"), engineBox)
+
+        // Container for the per-engine settings: empty for StormDNS, Cotten for
+        // CottenDNS, the SlipNet block for the eight SlipNet modes. Rebuilt in
+        // place when the engine or any control inside it changes.
+        val cottenHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Where the shared resolver group (source + list + import) lives.
+        // Storm and Cotten read it at the bottom of the form; SlipNet reads it
+        // in the middle, right after DNS transport, so the SAME views are
+        // re-parented into the SlipNet block instead of a second copy existing.
+        val resolverHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // The MasterDNS-only fields (SecureStore key + encryption method) live
+        // in their own container: a SlipNet profile has a public key inside the
+        // profile and its engines fix their own crypto, so showing them there
+        // would offer choices that do nothing.
+        val legacyHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // 3.4.51: a locked profile's header facts. Nothing from the profile
+        // itself is printed — the engine's name, the account it dials as, and
+        // its terms are all the page may say.
+        val lockedHeaderHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (lockedView && existing != null) {
+            lockedHeaderHost.addView(label(
+                Strings.t(MasterDnsConfigs.engineLabel(existing)), 13f, MUTED,
+            ).apply { setPadding(0, dp(14), 0, 0) })
+            val username = SlipNetLock.usernameOf(existing)
+            if (username.isNotEmpty()) {
+                lockedHeaderHost.addView(label(
+                    Strings.tf("%s: %s", Strings.t("Username"), username), 13f, MUTED,
+                ).apply { setPadding(0, dp(8), 0, 0) })
+            }
+            lockedHeaderHost.addView(label(
+                if (existing.allowSharing) Strings.t("Re-sharing: Allowed") else Strings.t("Re-sharing: Disabled"),
+                13f, MUTED,
+            ).apply { setPadding(0, dp(8), 0, 0) })
+            if (existing.expirationDate > 0L) {
+                lockedHeaderHost.addView(label(
+                    Strings.tf("Expires %s", expireDateText(existing.expirationDate)), 13f, MUTED,
+                ).apply { setPadding(0, dp(8), 0, 0) })
+            }
+            if (existing.boundDeviceId.isNotBlank()) {
+                val mine = !SlipNetLock.boundToAnotherDevice(existing, SlipNetLock.deviceId(this))
+                lockedHeaderHost.addView(label(
+                    if (mine) Strings.t("Locked to this device") else Strings.t("This profile is locked to another device"),
+                    13f, MUTED,
+                ).apply { setPadding(0, dp(8), 0, 0) })
+            }
+            // 3.4.64: the page's bottom Unlock and Delete buttons are gone, and
+            // with them the strip that held them. Both actions are still on the
+            // page — Unlock in the "Locked Profile" row at the top
+            // (lockedIdentityRow) and Delete as the card's trash icon in the DNS
+            // list, with the same confirm dialog.
+        }
+        // Filled in once every Basic row exists; the rebuild hooks below call
+        // it through this forward declaration.
+        var applyBasicRows: () -> Unit = {}
+        rebuildCottenSection = {
+            cottenHost.removeAllViews()
+            masterDnsCottenNumberFields.clear()
+            when {
+                masterDnsEngineValue == MasterDnsConfigs.ENGINE_COTTEN ->
+                    cottenHost.addView(buildCottenSection(onRebuild = { rebuildCottenSection?.invoke() }))
+                MasterDnsConfigs.isSlipNet(masterDnsEngineValue) ->
+                    cottenHost.addView(buildSlipNetSection(
+                        // Posted: a control inside the section asks for this
+                        // rebuild, and it must not be detached mid-dispatch.
+                        // Delayed past the switch animation (~250ms) so no
+                        // toggle ever loses its animation to a rebuild.
+                        onRebuild = { basicBody.postDelayed({ rebuildCottenSection?.invoke() }, 280) },
+                        resolverHost = resolverHost,
+                        // 3.4.61: the block is always filtered on a locked page —
+                        // what it hides is the profile's identity, and that is
+                        // hidden for every engine, not only SlipNet.
+                        lockedView = lockedView,
+                        hiddenResolverCount = when {
+                            lockedView && existing?.resolversHidden == true ->
+                                SlipNetSettings.resolverTokens(existing.resolvers).size
+                            else -> -1
+                        },
+                        allowCreds = lockedCreds,
+                    ))
+            }
+            legacyHost.visibility =
+                if (MasterDnsConfigs.isSlipNet(masterDnsEngineValue)) View.GONE else View.VISIBLE
+            applyBasicRows()
+        }
+
+        field("remark", Strings.t("Remark"), existing?.remark ?: "", InputType.TYPE_CLASS_TEXT)
+        field("domain", Strings.t("Domain"), existing?.domain ?: "", InputType.TYPE_CLASS_TEXT)
+        field("key", Strings.t("Encryption key"),
+            existing?.let { MasterDnsConfigs.getKey(this, it.id) } ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            host = legacyHost)
+
+        // Method: a real dropdown, default XOR (index 1) — the model's own
+        // fallback, and what the commit that added this page promised.
+        legacyHost.addView(group(
+            Strings.t("Method"),
+            masterDnsDropdown(masterDnsMethodLabels(), masterDnsMethodValue.coerceIn(0, 5)) { pos ->
+                masterDnsMethodValue = pos
+            },
+        ))
+
+        // 3.4.90: how many healthy resolvers the session waits for before it
+        // connects. Three values only — the request's list — through the SAME
+        // shared dropdown the engine, method and resolver-source rows use, so
+        // the chevron, its rotation and its open/close behaviour come with it
+        // unchanged (END_ICON_DROPDOWN_MENU owns that; nothing is added here).
+        // The number reaches the engine as MTU_EARLY_START_TARGET and is the
+        // cohort the session's download MTU is chosen against, which is why the
+        // two larger rows exist at all.
+        //
+        // 3.4.91: ONE view, two pages. It starts in legacyHost for the ordinary
+        // order and applyLockedRows re-parents the very same view on a locked
+        // profile — a second copy would be a second EditText writing one state,
+        // and the last-built one would win.
+        val healthyResolversRow = run {
+            val options = MasterDnsConfigs.HEALTHY_RESOLVERS_OPTIONS
+            val chosen = options.indexOf(masterDnsHealthyResolvers).takeIf { it >= 0 }
+                ?: options.indexOf(MasterDnsConfigs.HEALTHY_RESOLVERS_DEFAULT)
+            val block = group(
+                Strings.t("Healthy resolvers before connect"),
+                masterDnsDropdown(options.map { it.toString() }, chosen) { pos ->
+                    masterDnsHealthyResolvers = options.getOrElse(pos) {
+                        MasterDnsConfigs.HEALTHY_RESOLVERS_DEFAULT
+                    }
+                },
+            )
+            // The hint under the dropdown, built exactly like mtuCaptionRow: the
+            // same 12.5sp MUTED line at a 6dp top margin, so the two captions on
+            // this tab read as one family. It is inside the row's own view, so
+            // the locked page gets it with the row itself — no second copy.
+            block.addView(label(
+                Strings.t("A higher number means a later first connection, but better connection quality and speed."),
+                12.5f, MUTED,
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            })
+            block
+        }
+        legacyHost.addView(healthyResolversRow)
+
+        // Parallel MTU tests: integer 1..10000, default 50 (owned by Basic).
+        // 3.4.81: shows the saved number, and 50 whenever the config has none —
+        // the old `?: "50"` sat behind a let that could still hand back a blank
+        // or a saved value the range check would later refuse.
+        val savedParallelism = existing?.let { masterDnsAdvanceOf(it)[MasterDnsTuning.MTU_PARALLELISM_KEY] }
+            ?.trim()?.toIntOrNull()?.takeIf { it in 1..10000 }
+        field("mtuParallel", Strings.t("Parallel MTU tests"),
+            (savedParallelism ?: MasterDnsTuning.DEFAULT_MTU_PARALLELISM).toString(),
+            InputType.TYPE_CLASS_NUMBER, ltr = true)
+        val mtuCaptionRow = label(
+            Strings.t("More parallel MTU tests can make the first connection faster, but may put pressure on the phone."),
+            12.5f, MUTED,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+
+        // Fast: a real switch, wired to STARTUP_MODE by MasterDnsEngine.
+        val fastRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        val fastText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fastText.addView(label(Strings.t("Fast mode"), 15f, INK, TypefaceStyle.MEDIUM))
+        fastText.addView(
+            label(
+                Strings.t("On: scan once, then use saved valid resolvers. Off: scan every time."),
+                12.5f, MUTED,
+            ),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) },
+        )
+        fastRow.addView(fastText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val fastSwitch = dnsSwitch(existing?.fastMode ?: true).apply {
+            setOnCheckedChangeListener { _, on ->
+                masterDnsFastValue = on
+                // 3.4.80: the profile label reads this switch, so it has to be
+                // re-derived the moment it moves, not at the next edit.
+                masterDnsProfileRefresh?.invoke()
+            }
+        }
+        masterDnsFastValue = fastSwitch.isChecked
+        fastRow.addView(fastSwitch)
+        fastRow.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+
+        // Resolver source: which list actually reaches the engine. The two
+        // built-ins live in assets and leave the box empty; typing, pasting or
+        // importing flips this to Custom, so exactly one of the two is ever
+        // authoritative. Same dropdown component as Method, chevron included.
+        // 3.4.64: the labels are a mutable list because the lists the user
+        // saves from a scan are added to the menu while the page is open; the
+        // source each label stands for is kept beside it, in the same order.
+        val resolverSourceLabels = MasterDnsResolvers.sources().map { Strings.t(MasterDnsResolvers.labelKey(it)) }.toMutableList()
+        var resolverSourceOrder: List<String> = MasterDnsResolvers.sources()
+        var resolverBox: com.google.android.material.textfield.TextInputLayout? = null
+        var resolverEdit: com.google.android.material.textfield.TextInputEditText? = null
+        var resolverGuard = false
+        // 3.4.63: set once the Scan button's state exists (it is declared
+        // further down). A change to the source or to the list drops the
+        // position a Resume would have continued from. 3.4.64: a scan's
+        // position now lives in the scan service, so this is a no-op.
+        var clearResumeHook: () -> Unit = {}
+
+        /** Placeholder inside the empty box names the built-in list it stands for. */
+        fun applyResolverHint() {
+            val edit = resolverEdit ?: return
+            edit.hint = MasterDnsResolvers.hintKey(masterDnsResolverSource)?.let { Strings.t(it) } ?: ""
+            edit.setHintTextColor(MUTED)
+        }
+
+        /** Puts the dropdown label back in step after a text-driven switch. */
+        fun syncResolverLabel() {
+            val index = resolverSourceOrder.indexOf(masterDnsResolverSource).coerceAtLeast(0)
+            (resolverBox?.getChildAt(0) as? android.widget.AutoCompleteTextView)
+                ?.setText(resolverSourceLabels.getOrElse(index) { "" }, false)
+        }
+
+        val resolverSourceDropdown = masterDnsDropdown(
+            resolverSourceLabels.toList(),
+            resolverSourceOrder.indexOf(masterDnsResolverSource).coerceAtLeast(0),
+        ) { pos ->
+            masterDnsResolverSource =
+                resolverSourceOrder.getOrElse(pos) { MasterDnsResolvers.DEFAULT_SOURCE }
+            // The list the page stands for has changed: a stopped scan's
+            // position no longer belongs to it.
+            clearResumeHook()
+            when {
+                MasterDnsResolvers.isBuiltIn(masterDnsResolverSource) -> {
+                    // Picking a built-in discards whatever the box held: the list it
+                    // stands for comes from assets, and keeping both would leave two
+                    // answers to the same question.
+                    resolverGuard = true
+                    resolverEdit?.setText("")
+                    resolverGuard = false
+                }
+                SavedResolverLists.find(this, masterDnsResolverSource) != null -> {
+                    // Picking a saved list fills the box with it, exactly as picking
+                    // 7629 stands for that list: what the user sees is what connects.
+                    resolverGuard = true
+                    resolverEdit?.setText(MasterDnsResolvers.read(this, masterDnsResolverSource))
+                    resolverGuard = false
+                }
+            }
+            applyResolverHint()
+            // A built-in stands for thousands of resolvers, a custom box for as
+            // many as it holds — that count is what gates mode/spread (D2).
+            // Posted: this dropdown lives inside the block being rebuilt.
+            basicBody.post { rebuildCottenSection?.invoke() }
+        }
+        resolverBox = resolverSourceDropdown
+        val resolverSourceRow = group(Strings.t("Resolver source"), resolverSourceDropdown)
+
+        // Resolvers: multi-line, and empty while a built-in list is selected.
+        // 3.4.51: a record may hide its resolvers (field 36/37). They are kept
+        // for the ENGINE and never painted here — the box opens empty, and save
+        // preserves the stored list (see saveMasterDnsConfig).
+        val resolverField = field("resolvers", Strings.t("DNS Resolver"),
+            when {
+                existing?.resolversHidden == true -> ""
+                // A locked page must show the record's own list so it can be
+                // edited; the source dropdown may be any built-in, not custom.
+                lockedView -> existing?.resolvers.orEmpty()
+                masterDnsResolverSource == MasterDnsResolvers.SOURCE_CUSTOM ->
+                    prefillResolvers ?: existing?.resolvers.orEmpty()
+                else -> ""
+            },
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, multiline = true,
+            // IPs and ports: LTR content, so they are not right-aligned in fa.
+            ltr = true)
+        rowViews["resolvers"]?.addView(caption(Strings.t("IP or domain (host:port)"))
+            .apply { setPadding(0, dp(2), 0, 0) })
+        resolverEdit = resolverField
+        applyResolverHint()
+        resolverField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                // A programmatic clear (picking a built-in) is not the user typing.
+                if (resolverGuard) return
+                if (s.isNullOrBlank()) return
+                // The user changed the list: a stopped scan's position no
+                // longer belongs to it, whatever the source ends up being.
+                clearResumeHook()
+                if (masterDnsResolverSource == MasterDnsResolvers.SOURCE_CUSTOM) return
+                masterDnsResolverSource = MasterDnsResolvers.SOURCE_CUSTOM
+                syncResolverLabel()
+                applyResolverHint()
+            }
+        })
+        // The resolver count decides whether Resolver mode is shown at all
+        // (D2), so the section is rebuilt when the box loses focus — never on
+        // each keystroke, which would steal the cursor mid-word.
+        resolverField.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus && MasterDnsConfigs.isSlipNet(masterDnsEngineValue)) {
+                val now = SlipNetSettings.resolverTokens(resolverField.text?.toString().orEmpty()).size
+                if (now != masterDnsResolverCountAtBuild) {
+                    basicBody.post { rebuildCottenSection?.invoke() }
+                }
+            }
+        }
+        val importResolversRow = createSettingsButton(Strings.t("Import DNS resolvers from TXT")) {
+            importMasterDnsResolvers()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+                .apply { topMargin = dp(10) }
+        }
+
+        // 3.4.62 – 3.4.64: Scan — the one button and the one status line for
+        // both probes. Storm/Cotten run the engine's own `--scan-only` probe
+        // (EngineScanner); the eight SlipNet modes run SlipNet's two-phase scan
+        // (SlipNetResolverScan). Everything around the probe — the button's
+        // three states, the status line, keeping a partial result and Resume —
+        // is shared, so the two paths differ only in the probe and the numbers
+        // it answers with.
+        //
+        // 3.4.64: the scan runs in ResolverScanService, not on a thread this
+        // page owns. The page starts a scan, or — when it opens while one runs —
+        // re-attaches to it, and reads the service's session for its state.
+        // Leaving the page no longer stops a scan; only Stop does.
+        val scanStatus = label("", 12f, MUTED).apply {
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        // The buttons themselves, once built (they are declared further down;
+        // the functions above them only ever run after the page is built).
+        var scanButtonView: TextView? = null
+        var saveScannedView: TextView? = null
+
+        fun setScanButton(text: String) {
+            val button = scanButtonView ?: return
+            button.text = text
+            button.contentDescription = text
+        }
+
+        fun scanStatusLine(text: String) {
+            scanStatus.visibility = View.VISIBLE
+            scanStatus.text = text
+        }
+
+        /** The scan the page is showing, when there is one in this process. */
+        fun currentSession(): ResolverScanSession? = ResolverScanService.session
+
+        /**
+         * The healthy resolvers "Save Scanned Resolvers" would keep: only the
+         * ones the scan itself called healthy.
+         *
+         * 3.4.66: until this build an empty scan list fell back to whatever the
+         * box held, so a Custom or saved list — never scanned, or scanned
+         * before any healthy resolver was found — turned the button on and its
+         * whole unscanned content could be stored as a "scanned" list. The box
+         * is not a scan result; "Last scan" is how an earlier result is
+         * re-used.
+         */
+        fun healthyForSave(): List<String> = currentSession()?.healthy.orEmpty()
+
+        /**
+         * Writes [healthy] into the box as Custom — the same three steps typing
+         * into it performs — or leaves the box alone when there is nothing to
+         * write. Save stays the user's; this only fills the box.
+         */
+        fun writeHealthyIntoBox(healthy: List<String>) {
+            if (healthy.isEmpty()) return
+            resolverGuard = true
+            resolverEdit?.setText(healthy.joinToString("\n"))
+            resolverGuard = false
+            masterDnsResolverSource = MasterDnsResolvers.SOURCE_CUSTOM
+            syncResolverLabel()
+            applyResolverHint()
+            basicBody.post { rebuildCottenSection?.invoke() }
+        }
+
+        /** Why a stopped scan stopped, as the status line's last word. */
+        fun stopWord(reason: EngineScanner.StopReason?): String = when (reason) {
+            EngineScanner.StopReason.STALLED -> Strings.t("stalled")
+            EngineScanner.StopReason.ENGINE_EXITED -> Strings.t("engine exited early")
+            else -> Strings.t("cancelled")
+        }
+
+        /**
+         * The one progress line for both probes. 3.4.66: a SlipNet scan prints
+         * its alive count as 3.4.63 did — «done / total · alive · healthy» —
+         * while the engine's probe, which has no alive notion, keeps the two
+         * numbers.
+         */
+        fun progressLine(done: Int, total: Int, alive: Int, healthy: Int, withAlive: Boolean): String {
+            if (withAlive) {
+                return Strings.tf("Scanning… %s · %s alive · %s healthy", "$done / $total", alive, healthy)
+            }
+            return Strings.tf("Scanning… %s · %s healthy", "$done / $total", healthy)
+        }
+
+        /** Enables the save button only when there is at least one healthy resolver to keep. */
+        fun renderSaveButton() {
+            val has = healthyForSave().isNotEmpty()
+            saveScannedView?.isEnabled = has
+            saveScannedView?.alpha = if (has) 1f else 0.45f
+        }
+
+        /**
+         * Paints the page from the service's session: the button's state, the
+         * progress line and the save button. Safe to call at any time; it
+         * reads, it never writes the session.
+         */
+        fun renderScanState() {
+            val s = currentSession()
+            when {
+                s == null -> setScanButton(Strings.t("Scan resolvers"))
+                s.running -> {
+                    setScanButton(Strings.t("Stop"))
+                    // 3.4.65: the live counts, which the service updates while
+                    // the scan runs — the lists themselves are only folded in
+                    // when a run ends, so they read 0 / 0 mid-scan.
+                    // 3.4.66: a SlipNet scan also shows its alive count.
+                    scanStatusLine(progressLine(s.done, s.total, s.aliveCount, s.healthyCount, s.tracksAlive))
+                }
+                s.canResume() -> setScanButton(Strings.t("Resume"))
+                else -> setScanButton(Strings.t("Scan resolvers"))
+            }
+            renderSaveButton()
+        }
+
+        /** Rebuilds the Resolver source dropdown in place, so a freshly saved list is offered. */
+        fun rebuildSourceDropdown() {
+            val saved = SavedResolverLists.all(this)
+            resolverSourceOrder = MasterDnsResolvers.sources(saved)
+            val labels = resolverSourceOrder.map { source ->
+                when {
+                    MasterDnsResolvers.label(source, saved) == "Last scan" -> Strings.t("Last scan")
+                    source.startsWith(SavedResolverLists.SOURCE_PREFIX) -> MasterDnsResolvers.label(source, saved)
+                    else -> Strings.t(MasterDnsResolvers.labelKey(source))
+                }
+            }
+            resolverSourceLabels.clear()
+            resolverSourceLabels.addAll(labels)
+            (resolverBox?.getChildAt(0) as? android.widget.AutoCompleteTextView)
+                ?.setAdapter(FullListAdapter(this@MainActivity, labels))
+            syncResolverLabel()
+        }
+
+        /**
+         * Paints the end of a run from the service's session: the kept healthy
+         * resolvers into the box, the status line, and Resume while unscanned
+         * resolvers remain. A finished scan is also kept as the source
+         * "Last scan".
+         */
+        fun renderScanEnd() {
+            val s = currentSession() ?: return
+            val end = ResolverScanService.lastEnd ?: return
+            writeHealthyIntoBox(s.healthy)
+            if (end.completed) {
+                scanStatusLine(Strings.tf("%d healthy resolvers found", s.healthy.size))
+                // The finished list becomes the one "Last scan" source,
+                // rewritten rather than added to.
+                SavedResolverLists.saveLastScan(this@MainActivity, s.healthy.joinToString("\n"))
+                rebuildSourceDropdown()
+            } else {
+                scanStatusLine(
+                    Strings.tf("Scan stopped — %d healthy resolvers kept", s.healthy.size) +
+                        " · " + stopWord(end.reason)
+                )
+            }
+            renderScanState()
+        }
+
+        /**
+         * The profile the scan service rebuilds its TOML from: the editor's
+         * current Domain, Method, key, Advance values and engine.
+         */
+        fun scanConfig(): MasterDnsConfigs.Config {
+            val domain = masterDnsEditorFields["domain"]?.text?.toString()?.trim().orEmpty()
+            return MasterDnsConfigs.Config(
+                id = "resolver-scan",
+                remark = "resolver scan",
+                domain = domain,
+                method = masterDnsMethodValue,
+                resolvers = "",
+                advanced = MasterDnsTuning.render(
+                    masterDnsTuningFields, masterDnsAdvanceValues,
+                    masterDnsAdvanceValues[MasterDnsTuning.MTU_PARALLELISM_KEY]?.toIntOrNull() ?: 50,
+                ),
+                fastMode = false,
+                engine = masterDnsEngineValue,
+                cotten = masterDnsCotten.normalized(),
+            )
+        }
+
+        // 3.4.64: Workers — how many resolvers the scan tests at once, for both
+        // probes. It changes the scan only; a connect keeps its own
+        // "Parallel MTU tests" value. Kept across restarts.
+        val scanWorkersPrefs = getSharedPreferences(ResolverScanTuning.PREFS, Context.MODE_PRIVATE)
+        var scanWorkersSeek: android.widget.SeekBar? = null
+
+        /** The Workers value the scan runs with, from the slider. */
+        fun scanWorkers(): Int = ResolverScanTuning.clampWorkers(scanWorkersSeek?.progress?.plus(1))
+
+        val scanWorkersValueLabel = label(
+            ResolverScanTuning.parseWorkers(scanWorkersPrefs.getString(ResolverScanTuning.WORKERS_KEY, null)).toString(),
+            14f, INK, TypefaceStyle.MEDIUM,
+        )
+        val scanWorkersRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+
+        /**
+         * Starts one run of the right probe, in the scan service.
+         *
+         * A fresh start scans the list the page stands for from the top; a
+         * Resume continues the stopped scan from its first unscanned resolver
+         * and needs no list from the page. The service owns the scan from here.
+         */
+        fun startScan(resume: Boolean) {
+            val domain = masterDnsEditorFields["domain"]?.text?.toString()?.trim().orEmpty()
+            if (domain.isBlank()) {
+                toastShort(Strings.t("Enter the domain first"))
+                return
+            }
+            val s = currentSession()
+            if (resume && (s == null || !s.canResume())) return
+            val listText = if (resume) {
+                ""
+            } else if (MasterDnsResolvers.isBuiltIn(masterDnsResolverSource)) {
+                MasterDnsResolvers.read(this, masterDnsResolverSource)
+            } else {
+                // Custom, or a saved list: the box holds it.
+                resolverEdit?.text?.toString()?.trim().orEmpty().ifEmpty {
+                    SavedResolverLists.resolversOf(this, masterDnsResolverSource).orEmpty()
+                }
+            }
+            if (!resume && listText.isBlank()) {
+                toastShort(Strings.t("No resolvers to scan"))
+                return
+            }
+            val startedTotal = if (resume) {
+                currentSession()?.total ?: 0
+            } else if (MasterDnsConfigs.isSlipNet(masterDnsEngineValue)) {
+                // The same count the service will scan: SlipNet's tokens,
+                // or the engine's lines.
+                SlipNetSettings.resolverTokens(listText).count { SlipNetEngine.resolverAddress(it) != null }
+            } else {
+                ResolverScanState.engineLines(listText).size
+            }
+            val keyText = masterDnsEditorFields["key"]?.text?.toString()?.trim().orEmpty()
+            ResolverScanService.start(
+                this, scanConfig(), keyText, listText, scanWorkers(), resume,
+            )
+            // The service's session appears on its own thread; the state is
+            // painted again when the start lands and on every progress event.
+            // The service's session is not built yet at this instant, so the
+            // first line shows the list's size and zero done; the first
+            // progress event replaces it with the live counts.
+            scanStatusLine(
+                progressLine(0, startedTotal, 0, 0, MasterDnsConfigs.isSlipNet(masterDnsEngineValue))
+            )
+            scanButtonView?.text = Strings.t("Stop")
+            scanButtonView?.contentDescription = Strings.t("Stop")
+        }
+
+        /** Stops the running scan from the editor's button; the kept resolvers are kept. */
+        fun stopScan() {
+            ResolverScanService.stop(this)
+        }
+
+        /** The Workers value the scan runs with, from the slider. */
+        scanWorkersRow.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(Strings.t("Workers"), 14f, INK, TypefaceStyle.MEDIUM),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(scanWorkersValueLabel)
+        })
+        scanWorkersRow.addView(android.widget.SeekBar(this).apply {
+            scanWorkersSeek = this
+            max = ResolverScanTuning.MAX_WORKERS - ResolverScanTuning.MIN_WORKERS
+            progress = ResolverScanTuning.parseWorkers(
+                scanWorkersPrefs.getString(ResolverScanTuning.WORKERS_KEY, null)
+            ) - ResolverScanTuning.MIN_WORKERS
+            contentDescription = Strings.t("Workers")
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                    val workers = ResolverScanTuning.clampWorkers(progress + ResolverScanTuning.MIN_WORKERS)
+                    scanWorkersValueLabel.text = workers.toString()
+                }
+
+                override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {
+                    val workers = ResolverScanTuning.clampWorkers(
+                        (seekBar?.progress ?: 0) + ResolverScanTuning.MIN_WORKERS
+                    )
+                    scanWorkersPrefs.edit()
+                        .putString(ResolverScanTuning.WORKERS_KEY, workers.toString())
+                        .apply()
+                }
+            })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        clearResumeHook = { }
+
+        val scanResolversRow = createSettingsButton(Strings.t("Scan resolvers")) {
+            val s = currentSession()
+            when {
+                s != null && s.running -> stopScan()
+                s != null && s.canResume() -> startScan(resume = true)
+                else -> startScan(resume = false)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+                .apply { topMargin = dp(10) }
+        }
+        scanButtonView = scanResolversRow
+
+        // 3.4.64: "Save Scanned Resolver" — keeps the healthy resolvers under a
+        // name, as a list any config can then pick from Resolver source. It is
+        // NOT the page's Save: that one stores the config.
+        /** Asks for a name and keeps the healthy resolvers under it. */
+        fun promptSaveScannedList() {
+            val healthy = healthyForSave()
+            if (healthy.isEmpty()) {
+                toastShort(Strings.t("No resolvers to scan"))
+                return
+            }
+            val suggested = (masterDnsEditorFields["remark"]?.text?.toString()?.trim().orEmpty().ifEmpty { "Scan" }) +
+                " · " + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+            val input = android.widget.EditText(this).apply {
+                setText(suggested)
+                setSingleLine()
+                setHint(Strings.t("Name"))
+            }
+            android.app.AlertDialog.Builder(this)
+                .setTitle(Strings.t("Save Scanned Resolvers"))
+                .setView(input)
+                .setPositiveButton(Strings.t("Save")) { _, _ ->
+                    val name = input.text?.toString()?.trim().orEmpty()
+                    val entry = SavedResolverLists.saveNamed(this, name, healthy.joinToString("\n"))
+                    if (entry == null) {
+                        toastShort(Strings.t("No resolvers to scan"))
+                    } else {
+                        // The saved list is offered at once, and picked: the box
+                        // now stands for it.
+                        masterDnsResolverSource = entry.source
+                        rebuildSourceDropdown()
+                        toastShort(Strings.tf("Saved %d resolvers as %s", healthy.size, entry.name))
+                    }
+                }
+                .setNegativeButton(Strings.t("Cancel"), null)
+                .show()
+        }
+
+        val saveScannedRow = createSettingsButton(Strings.t("Save Scanned Resolvers")) {
+            promptSaveScannedList()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+                .apply { topMargin = dp(6) }
+        }
+        saveScannedView = saveScannedRow
+
+
+        // The service reports each run's end; the page re-reads the session then.
+        val scanReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != ResolverScanService.ACTION_EVENT) return
+                // 3.4.65: the service sends the same action for progress and for
+                // the end of a run; the extra tells them apart.
+                if (intent?.getBooleanExtra(ResolverScanService.EXTRA_PROGRESS, false) == true) renderScanState()
+                else renderScanEnd()
+            }
+        }
+        val scanFilter = IntentFilter(ResolverScanService.ACTION_EVENT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(scanReceiver, scanFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(scanReceiver, scanFilter)
+        }
+        masterDnsEditorCleanup?.invoke()
+        masterDnsEditorCleanup = { unregisterReceiver(scanReceiver) }
+
+        // Opening the page while a scan runs re-attaches to it; a finished one
+        // shows its result if the box does not already hold something else.
+        if (currentSession()?.running == true) renderScanState()
+        else if (ResolverScanService.lastEnd != null) renderScanEnd()
+        renderSaveButton()
+
+
+        // ---- the Basic tab's order, owned by the selected engine ----
+        fun reparent(parent: LinearLayout, child: View?) {
+            child ?: return
+            (child.parent as? ViewGroup)?.removeView(child)
+            parent.addView(child)
+        }
+        // 3.4.61: the locked page's body. Only the identity block is hidden —
+        // DNS engine, Remark, Domain, Encryption key and Method are replaced by
+        // one locked row carrying its own Unlock. Everything else the editor can
+        // change, the locked page can change too, and Save writes it while
+        // leaving the hidden identity and the lock's own terms untouched.
+        val lockedIdentityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(14), 0, 0)
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_lock_24dp)
+                    setColorFilter(MUTED)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, LinearLayout.LayoutParams(dp(16), dp(16)))
+                addView(label(Strings.t("Locked Profile"), 15f, INK, TypefaceStyle.MEDIUM).apply {
+                    setPaddingRelative(dp(8), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(label(Strings.t("Unlock"), 15f, primary, TypefaceStyle.MEDIUM).apply {
+                    isClickable = true
+                    isFocusable = true
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    setOnClickListener { existing?.let { unlockSlipNetProfile(it) } }
+                })
+            })
+            addView(label(
+                Strings.t("Its settings are hidden until the profile is unlocked."),
+                12.5f, MUTED, TypefaceStyle.REGULAR,
+            ).apply { setPadding(0, dp(4), 0, dp(0)) })
+        }
+        // A list the sender hid stays hidden: the count is all this page may
+        // print, and Save must not touch the stored lines.
+        val hiddenResolversRow = label(
+            Strings.tf("%d resolvers (hidden)", SlipNetSettings.resolverTokens(existing?.resolvers.orEmpty()).size),
+            13f, MUTED, TypefaceStyle.REGULAR,
+        ).apply { setPadding(0, dp(12), 0, 0) }
+
+        val applyLockedRows: () -> Unit = {
+            basicBody.removeAllViews()
+            basicBody.addView(lockedHeaderHost)
+            basicBody.addView(lockedIdentityRow)
+            // The engine's own block: empty for Storm/Cotten, the transport and
+            // credential rows for SlipNet. buildSlipNetSection already filters
+            // identity out when lockedView is set.
+            (cottenHost.parent as? ViewGroup)?.removeView(cottenHost)
+            basicBody.addView(cottenHost)
+            reparent(basicBody, rowViews["mtuParallel"])
+            reparent(basicBody, mtuCaptionRow)
+            reparent(basicBody, fastRow)
+            // 3.4.91: the same row the ordinary page shows, re-parented — a
+            // locked profile can change the number too (Parallel MTU and Fast
+            // are already offered here), and saveLockedProfileEdits stores it.
+            reparent(basicBody, healthyResolversRow)
+            if (resolverHost.parent == null) {
+                // No engine block claimed it (Storm/Cotten, or DoH): the group
+                // belongs here, and only when the sender did not hide the list.
+                if (existing?.resolversHidden == true) {
+                    basicBody.addView(hiddenResolversRow)
+                } else {
+                    reparent(resolverHost, resolverSourceRow)
+                    reparent(resolverHost, rowViews["resolvers"])
+                    reparent(resolverHost, importResolversRow)
+                    reparent(resolverHost, scanWorkersRow)
+                    reparent(resolverHost, scanResolversRow)
+                    reparent(resolverHost, saveScannedRow)
+                    reparent(resolverHost, scanStatus)
+                    basicBody.addView(resolverHost)
+                }
+            }
+        }
+        applyBasicRows = rows@{
+            if (lockedView) {
+                applyLockedRows()
+                return@rows
+            }
+            val slip = MasterDnsConfigs.isSlipNet(masterDnsEngineValue)
+            basicBody.removeAllViews()
+            // SlipNet's editor reads Remark and Domain at the top, right under
+            // the engine picker; Storm/Cotten keep the order they shipped with.
+            reparent(basicBody, engineRow)
+            if (slip) {
+                reparent(basicBody, rowViews["remark"])
+                reparent(basicBody, rowViews["domain"])
+                reparent(basicBody, cottenHost)
+            } else {
+                reparent(basicBody, cottenHost)
+                reparent(basicBody, rowViews["remark"])
+                reparent(basicBody, rowViews["domain"])
+                reparent(basicBody, legacyHost)
+            }
+            reparent(basicBody, rowViews["mtuParallel"])
+            reparent(basicBody, mtuCaptionRow)
+            reparent(basicBody, fastRow)
+            // The three resolver rows always live inside their container, in
+            // this order; only the container's place (or its absence, under
+            // DoH) depends on the engine.
+            reparent(resolverHost, resolverSourceRow)
+            reparent(resolverHost, rowViews["resolvers"])
+            reparent(resolverHost, importResolversRow)
+            reparent(resolverHost, scanWorkersRow)
+            reparent(resolverHost, scanResolversRow)
+            reparent(resolverHost, saveScannedRow)
+            reparent(resolverHost, scanStatus)
+            if (!slip) {
+                // SlipNet parented it inside its own block; for every other
+                // engine it stays where it has always been, at the bottom.
+                reparent(basicBody, resolverHost)
+            }
+        }
+        rebuildCottenSection?.invoke()
+
+        // ---- Advance tab (generated from the engine's tuning base) ----
+        val fields = masterDnsTuningFields
+        val userOverrides = existing?.let { masterDnsAdvanceOf(it) } ?: emptyMap()
+
+        // Values BEFORE views, and this order is load-bearing.
+        //
+        // saveMasterDnsConfig reads this map; MasterDnsTuning.render() skips a
+        // key that is absent (raw.isEmpty() -> continue) and firstInvalid()
+        // ignores it too. Until now the map only filled up as a side effect of
+        // the eager row builder writing each key, so deferring those rows
+        // without this loop would have made "edit the Remark on Basic and Save"
+        // silently discard every Advance override on the config.
+        for (f in fields) {
+            masterDnsAdvanceValues[f.key] =
+                MasterDnsTuning.display(f.kind, userOverrides[f.key] ?: f.defaultRaw)
+        }
+
+        // Profile picker: first thing on the Advance tab, built with the page so
+        // it is there the moment the tab is tapped, before any deferred rows.
+        // Changing it rewrites the values below and rebuilds the rows; the
+        // picker never writes anything at save time.
+        val profileState = masterDnsProfileState(fields, userOverrides)
+        advanceBody.addView(masterDnsProfilePicker(profileState) { kind ->
+            applyMasterDnsProfile(kind, fields)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(10); marginStart = dp(16); marginEnd = dp(16) })
+        masterDnsProfileRefresh = { refreshMasterDnsProfileLabel(fields) }
+
+        // ~74 rows is several hundred views. Building them all while the page
+        // is still opening was the visible delay; they are appended in chunks
+        // after the open animation, or in one go if the user gets there first.
+        var advanceBuilt = false
+        var builtUpTo = 0
+        var lastSection = ""
+
+        fun appendAdvanceUpTo(limit: Int) {
+            while (builtUpTo < limit) {
+                val f = fields[builtUpTo]
+                if (f.section != lastSection) {
+                    val first = lastSection.isEmpty()
+                    lastSection = f.section
+                    // Section headers are onSurface white and semi-bold, like the
+                    // reference — the turquoise title was invented here.
+                    advanceBody.addView(label(
+                        f.section.ifBlank { Strings.t("Advance Setting") }, 14f, INK, TypefaceStyle.MEDIUM,
+                    ).apply {
+                        typeface = android.graphics.Typeface.create(
+                            android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                        setPadding(dp(16), 0, dp(16), 0)
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = if (first) dp(10) else dp(24) })
+                }
+                advanceBody.addView(masterDnsAdvanceRow(f, masterDnsAdvanceValues[f.key] ?: f.defaultRaw),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = dp(12); marginStart = dp(16); marginEnd = dp(16) })
+                builtUpTo++
+            }
+        }
+
+        fun addAdvanceFooter() {
+            advanceBody.addView(label(
+                Strings.t("Changes apply on the next connection"), 12.5f, MUTED,
+            ), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(14) })
+        }
+
+        fun buildAdvanceAll() {
+            if (advanceBuilt) return
+            appendAdvanceUpTo(fields.size)
+            advanceBuilt = true
+            addAdvanceFooter()
+        }
+
+        fun buildAdvanceChunk() {
+            // 3.4.61: a locked page builds the Advance tab like any other — it is
+            // editable, so it must not open empty.
+            // The editor may have closed while the chunk chain was running.
+            if (advanceBuilt || !advanceBody.isAttachedToWindow) return
+            appendAdvanceUpTo(minOf(builtUpTo + 12, fields.size))
+            if (builtUpTo >= fields.size) {
+                advanceBuilt = true
+                addAdvanceFooter()
+            } else {
+                advanceBody.post { buildAdvanceChunk() }
+            }
+        }
+
+        // A tab tap that lands before the deferred build gets the tab built
+        // synchronously instead of an empty page.
+        ensureAdvanceBuilt = { buildAdvanceAll() }
+        masterDnsAdvanceRebuild = {
+            // Keep the picker (child 0); remove the rows and section headers.
+            while (advanceBody.childCount > 1) advanceBody.removeViewAt(advanceBody.childCount - 1)
+            advanceBuilt = false
+            builtUpTo = 0
+            lastSection = ""
+            buildAdvanceAll()
+        }
+
+        content.addView(basicBody)
+        content.addView(advanceBody)
+
+        // Save: one button for both tabs, and now for both faces of the page.
+        // A locked profile's Save writes what that page may change and keeps the
+        // hidden identity and the lock's terms exactly as they were.
+        content.addView(createSettingsButton(Strings.t("Save")) {
+            if (lockedView) saveLockedProfileEdits(existing) else saveMasterDnsConfig(existing)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(22) })
+
+        scroll.addView(content)
+        page.addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        page.setOnApplyWindowInsetsListener { _, insets ->
+            content.setPadding(dp(16), insets.systemWindowInsetTop + dp(12), dp(16), insets.systemWindowInsetBottom + dp(24))
+            insets
+        }
+        masterDnsEditorPage = page
+        pageHost.addView(page)
+        page.requestApplyInsets()
+        animatePageOpen(page)
+        // Build the hidden tab once the open animation is over, so the editor
+        // appears at once and that cost lands behind an already-painted page.
+        advanceBody.postDelayed({ buildAdvanceChunk() }, PAGE_ANIMATION_MS)
+    }
+
+    /** Values of the advanced TOML stored on a config, keyed by TOML key. */
+    private fun masterDnsAdvanceOf(config: MasterDnsConfigs.Config): Map<String, String> =
+        MasterDnsTuning.overrides(config.advanced)
+
+    /** Set while an editor is open: re-derives the picker label after any edit. */
+    private var masterDnsProfileRefresh: (() -> Unit)? = null
+    /** Set while an editor is open: rebuilds the Advance rows from the live values. */
+    private var masterDnsAdvanceRebuild: (() -> Unit)? = null
+    private var masterDnsProfileDropdown: com.google.android.material.textfield.TextInputLayout? = null
+    /**
+     * Rebuilds the CottenDNS section in place (3.4.46). Set while the editor is
+     * open and cleared with the other editor hooks, because a lambda pointing at
+     * a detached page would leak it.
+     */
+    private var rebuildCottenSection: (() -> Unit)? = null
+
+    /** Edits in progress for the editor; read back by saveMasterDnsConfig. */
+    private var masterDnsAdvanceValues: MutableMap<String, String> = mutableMapOf()
+    private var masterDnsMethodValue: Int = 1
+    /** Which resolver list the open editor would save (3.4.45). */
+    private var masterDnsResolverSource: String = MasterDnsResolvers.DEFAULT_SOURCE
+    private var masterDnsFastValue: Boolean = true
+    /**
+     * 3.4.90: the editor's live "Healthy resolvers before connect" — one of
+     * [MasterDnsConfigs.HEALTHY_RESOLVERS_OPTIONS]. The dropdown writes it and
+     * saveMasterDnsConfig stores it on the config; the locked page does not
+     * carry the row (legacyHost is not attached there), so its own save path
+     * leaves the stored value alone.
+     */
+    private var masterDnsHealthyResolvers: Int = MasterDnsConfigs.HEALTHY_RESOLVERS_DEFAULT
+    /** Which engine the open editor would save (3.4.46). */
+    private var masterDnsEngineValue: String = MasterDnsConfigs.ENGINE_MASTERDNS
+    /** CottenDNS settings in progress; the section rewrites this as controls move. */
+    private var masterDnsCotten: CottenDnsSettings = CottenDnsSettings.DEFAULTS
+
+    /** 3.4.51: the SlipNet block of the profile being edited. */
+    private var masterDnsSlipnet: SlipNetSettings = SlipNetSettings.DEFAULTS
+    /**
+     * How many resolvers the box (or the selected built-in list) stood for when
+     * the section was last built. Losing focus compares against it to decide
+     * whether the D2 gate needs re-evaluating — typing alone never rebuilds.
+     */
+    private var masterDnsResolverCountAtBuild: Int = -1
+    /** The PEM field an "Import Key File" pick will fill, while it is open. */
+    private var masterDnsKeyImportTarget: android.widget.EditText? = null
+    /** Numeric CottenMax inputs of the open editor, keyed by their settings name. */
+    private val masterDnsCottenNumberFields: MutableMap<String, EditText> = mutableMapOf()
+    /** The range each numeric input must satisfy, so save can reject by name. */
+    private val masterDnsCottenRanges: MutableMap<String, IntRange> = mutableMapOf()
+
+    /**
+     * Bounds for every numeric CottenDNS input, in the engine's own words (see
+     * the Go client's validateCottenMaxClient). The editor draws each range into
+     * its caption and save rejects by name from this same table, so a control
+     * can never advertise a range the validator does not enforce.
+     */
+    private val cottenNumberRanges: Map<String, IntRange> = linkedMapOf(
+        "lowReductionPercent" to 10..90,
+        "failoverAfterMs" to 100..60000,
+        "safeQName" to 64..253,
+        "maxQName" to 64..253,
+        "maxAnswer" to 512..1232,
+        "maxPathWindow" to 1..1024,
+        "maxInflight" to 1..4096,
+        "fecDataShards" to 2..16,
+        "fecParityShards" to 1..4,
+        "sessionIdleMs" to 1000..90000,
+        "holdMs" to 0..1500,
+        "discoverySampleRanges" to 0..4096,
+        "discoveryWant" to 1..4096,
+        "discoveryConcurrency" to 1..64,
+        "discoveryPaceMs" to 1..60000,
+        "dnsPaddingBlockSize" to 0..4096,
+        "backgroundScanParallelism" to 1..100,
+        "resolverDoTPort" to 1..65535,
+        "resolverDoHPort" to 1..65535,
+    )
+
+    /**
+     * Builds the CottenDNS settings (3.4.46). It is a member, not a local, so
+     * the engine dropdown can rebuild it in place. Every control writes into
+     * [masterDnsCotten] and then calls [onRebuild], which redraws the gates
+     * (CottenMax block, rate-limit block) from the new state.
+     */
+    private fun buildCottenSection(onRebuild: () -> Unit): LinearLayout {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun caption(text: String): TextView = label(text, 12f, MUTED, TypefaceStyle.REGULAR)
+        fun group(title: String, control: View): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(12), 0, 0)
+                addView(caption(title))
+                addView(control, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4) })
+            }
+        fun outline(): com.google.android.material.textfield.TextInputLayout =
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                isHintEnabled = false
+                boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                boxStrokeColor = dnsBoxStroke(DIVIDER)
+            }
+        fun numberInput(key: String, title: String, value: Int): LinearLayout {
+            val range = cottenNumberRanges[key]
+            val box = outline()
+            val edit = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                setText(value.toString())
+                setTextColor(INK)
+                textSize = 14f
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                setSingleLine(true)
+            }
+            box.addView(edit)
+            masterDnsCottenNumberFields[key] = edit
+            // Clamp-free: the value is validated on save with the range in the hint,
+            // so the user sees exactly what the engine will accept.
+            edit.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                    val n = s?.toString()?.toIntOrNull() ?: return
+                    masterDnsCotten = withCottenNumber(masterDnsCotten, key, n)
+                }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            })
+            val wrap = group(title, box)
+            if (range != null) {
+                wrap.addView(caption(Strings.tf("Range %s to %s", range.first, range.last)).apply {
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            return wrap
+        }
+        fun dropdown(title: String, labels: List<String>, values: List<String>, current: String,
+                     onPick: (String) -> Unit): LinearLayout {
+            val idx = values.indexOf(current).coerceAtLeast(0)
+            return group(title, masterDnsDropdown(labels, idx) { pos ->
+                onPick(values.getOrElse(pos) { values[0] })
+                // Detach on the next loop pass: the click arrives from the
+                // dropdown popup, and pulling its parent apart inside the
+                // callback is a use-after-detach on the menu view.
+                root.post { onRebuild() }
+            })
+        }
+        fun toggle(title: String, value: Boolean, onPick: (Boolean) -> Unit): LinearLayout {
+            val labels = listOf(Strings.t("Off"), Strings.t("On"))
+            return dropdown(title, labels, listOf("false", "true"), value.toString()) { v ->
+                onPick(v == "true")
+            }
+        }
+        val c = masterDnsCotten
+
+        // --- Mode: the one switch that opens the CottenMax block.
+        root.addView(dropdown(
+            Strings.t("CottenDNS mode"),
+            listOf(Strings.t("Legacy"), Strings.t("CottenMax")),
+            CottenDnsSettings.tunnelModes, c.tunnelMode,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(tunnelMode = v) })
+
+        // --- Basic CottenDNS fields (labels above the controls, as elsewhere).
+        root.addView(dropdown(
+            Strings.t("Config preset"),
+            listOf(Strings.t("Use the default preset"), Strings.t("Speed"), Strings.t("Survival"),
+                   Strings.t("TCP survival"), Strings.t("Master/Storm compatibility")),
+            CottenDnsSettings.configPresets, c.configPreset,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(configPreset = v) })
+
+        root.addView(dropdown(
+            Strings.t("Transport"),
+            listOf(Strings.t("Preset"), Strings.t("Auto"), Strings.t("UDP"), Strings.t("TCP"),
+                   Strings.t("DoT"), Strings.t("DoH"), Strings.t("DoH3"), Strings.t("DoQ")),
+            CottenDnsSettings.transportModes, c.transportMode,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(transportMode = v) })
+
+        root.addView(dropdown(
+            Strings.t("Delivery"),
+            listOf(Strings.t("Preset"), Strings.t("TXT only"), Strings.t("TXT + CNAME"),
+                   Strings.t("TXT + HTTPS"), Strings.t("TXT + AAAA"), Strings.t("All record types")),
+            CottenDnsSettings.deliveryModes, c.deliveryMode,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(deliveryMode = v) })
+
+        root.addView(dropdown(
+            Strings.t("QNAME shaping"),
+            listOf(Strings.t("Preset"), Strings.t("Off"), Strings.t("Moderate"), Strings.t("Aggressive")),
+            CottenDnsSettings.qnameModes, c.qnameMode,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(qnameMode = v) })
+
+        root.addView(dropdown(
+            Strings.t("IP mode"),
+            listOf(Strings.t("Preset"), Strings.t("Auto"), Strings.t("IPv4 + IPv6"),
+                   Strings.t("IPv4 only"), Strings.t("IPv6 only")),
+            CottenDnsSettings.ipModes, c.ipMode,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(ipMode = v) })
+
+        root.addView(dropdown(
+            Strings.t("Query rate limit"),
+            CottenDnsSettings.rateLimits.map { if (it == "off") Strings.t("Off") else it },
+            CottenDnsSettings.rateLimits, c.queryRateLimit,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(queryRateLimit = v) })
+
+        // Scope only matters when a rate limit is on; hidden otherwise.
+        if (c.queryRateLimit != CottenDnsSettings.RATE_OFF) {
+            root.addView(dropdown(
+                Strings.t("Rate scope"),
+                listOf(Strings.t("Total"), Strings.t("Per resolver"), Strings.t("Per domain")),
+                CottenDnsSettings.rateScopes, c.queryRateScope,
+            ) { v -> masterDnsCotten = masterDnsCotten.copy(queryRateScope = v) })
+        }
+
+        root.addView(dropdown(
+            Strings.t("Timing mask"),
+            listOf(Strings.t("Off"), Strings.t("Light"), Strings.t("Strong")),
+            CottenDnsSettings.timingMasks, c.timingMask,
+        ) { v -> masterDnsCotten = masterDnsCotten.copy(timingMask = v) })
+
+        root.addView(numberInput("backgroundScanParallelism",
+            Strings.t("Background scan parallelism"), c.backgroundScanParallelism))
+
+        root.addView(group(Strings.t("TLS server name"),
+            outline().also { box ->
+                val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                    setText(c.resolverTlsServerName); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                    addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                            masterDnsCotten = masterDnsCotten.copy(resolverTlsServerName = s?.toString().orEmpty())
+                        }
+                        override fun afterTextChanged(s: android.text.Editable?) {}
+                    })
+                }
+                box.addView(e)
+            }))
+
+        root.addView(group(Strings.t("TLS pin"),
+            outline().also { box ->
+                val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                    setText(c.resolverTlsPin); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                    addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                            masterDnsCotten = masterDnsCotten.copy(resolverTlsPin = s?.toString().orEmpty())
+                        }
+                        override fun afterTextChanged(s: android.text.Editable?) {}
+                    })
+                }
+                box.addView(e)
+            }))
+
+        // 3.4.50: the encrypted-resolver knobs only exist for an encrypted
+        // transport (dot/doh/doh3/doq, with the preset resolved through
+        // effectiveTransport()). The transport dropdown already rebuilds this
+        // form, so these appear and disappear with it — and because the values
+        // live in masterDnsCotten, hiding them never clears what was saved.
+        if (c.usesEncryptedTransport()) {
+            root.addView(numberInput("resolverDoTPort", Strings.t("DoT port"), c.resolverDoTPort))
+            root.addView(numberInput("resolverDoHPort", Strings.t("DoH port"), c.resolverDoHPort))
+            // A string, not a port: it goes through a text listener like TLS
+            // server name, never through withCottenNumber.
+            root.addView(group(Strings.t("DoH path"),
+                outline().also { box ->
+                    val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(c.resolverDoHPath); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                                masterDnsCotten = masterDnsCotten.copy(resolverDoHPath = s?.toString().orEmpty())
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(e)
+                }))
+        }
+
+        // --- CottenMax block: shown only in CottenMax mode and not in the
+        //     Master/Storm compatibility preset (that preset forces legacy shape).
+        if (c.showsMaxOptions) {
+            root.addView(caption(Strings.t("Advanced CottenMax settings")).apply {
+                setPadding(0, dp(16), 0, 0)
+            })
+            root.addView(dropdown(
+                Strings.t("Traffic profile"),
+                listOf(Strings.t("Full"), Strings.t("Low")),
+                CottenMaxOptions.trafficProfileAllowed, c.max.trafficProfile,
+            ) { v -> masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(trafficProfile = v)) })
+            root.addView(numberInput("lowReductionPercent", Strings.t("Low-traffic reduction %"), c.max.lowReductionPercent))
+            root.addView(numberInput("failoverAfterMs", Strings.t("Failover after (ms)"), c.max.failoverAfterMs))
+            root.addView(numberInput("safeQName", Strings.t("Safe QNAME length"), c.max.safeQName))
+            root.addView(numberInput("maxQName", Strings.t("Max QNAME length"), c.max.maxQName))
+            root.addView(numberInput("maxAnswer", Strings.t("Max answer size"), c.max.maxAnswer))
+            root.addView(numberInput("maxPathWindow", Strings.t("Max path window"), c.max.maxPathWindow))
+            root.addView(numberInput("maxInflight", Strings.t("Max in-flight packets"), c.max.maxInflight))
+            root.addView(toggle(Strings.t("Download FEC"), c.max.fecDownloadEnabled) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(fecDownloadEnabled = v))
+            })
+            root.addView(numberInput("fecDataShards", Strings.t("FEC data shards"), c.max.fecDataShards))
+            root.addView(numberInput("fecParityShards", Strings.t("FEC parity shards"), c.max.fecParityShards))
+            root.addView(numberInput("sessionIdleMs", Strings.t("Session idle (ms)"), c.max.sessionIdleMs))
+            root.addView(numberInput("holdMs", Strings.t("Hold (ms)"), c.max.holdMs))
+            root.addView(group(Strings.t("Standby domains"),
+                outline().also { box ->
+                    val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(c.max.standbyDomains); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(standbyDomains = s?.toString().orEmpty()))
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(e)
+                }))
+            root.addView(toggle(Strings.t("Resolver discovery"), c.max.discoveryEnabled) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(discoveryEnabled = v))
+            })
+            root.addView(group(Strings.t("Discovery country"),
+                outline().also { box ->
+                    val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(c.max.discoveryCountry); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(discoveryCountry = s?.toString().orEmpty()))
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(e)
+                }))
+            root.addView(numberInput("discoverySampleRanges", Strings.t("Discovery sample ranges"), c.max.discoverySampleRanges))
+            root.addView(toggle(Strings.t("Discovery cache"), c.max.discoveryCacheEnabled) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(discoveryCacheEnabled = v))
+            })
+            root.addView(group(Strings.t("Network ID"),
+                outline().also { box ->
+                    val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(c.max.discoveryNetworkId); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(discoveryNetworkId = s?.toString().orEmpty()))
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(e)
+                }))
+            root.addView(group(Strings.t("Discovery candidates"),
+                outline().also { box ->
+                    val e = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(c.max.discoveryCandidates); setTextColor(INK); textSize = 14f; setSingleLine(true)
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c2: Int) {
+                                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(discoveryCandidates = s?.toString().orEmpty()))
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(e)
+                }))
+            root.addView(numberInput("discoveryWant", Strings.t("Discovery resolvers wanted"), c.max.discoveryWant))
+            root.addView(numberInput("discoveryConcurrency", Strings.t("Discovery concurrency"), c.max.discoveryConcurrency))
+            root.addView(numberInput("discoveryPaceMs", Strings.t("Discovery pace (ms)"), c.max.discoveryPaceMs))
+            // 3.4.50: padding is a CottenMax packet-shaping knob, so it lives with
+            // the other Max fields (same place WhiteDNS puts it: after Discovery
+            // pace, before Label count jitter). Legacy no longer exposes it; a
+            // value already saved still reaches the TOML for encrypted transports.
+            root.addView(numberInput("dnsPaddingBlockSize", Strings.t("DNS padding block size"), c.max.dnsPaddingBlockSize))
+            root.addView(toggle(Strings.t("Label count jitter"), c.max.labelCountJitter) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(labelCountJitter = v))
+            })
+            root.addView(toggle(Strings.t("QNAME loss guard"), c.max.qnameLossGuard) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(qnameLossGuard = v))
+            })
+            root.addView(toggle(Strings.t("Fall back to DoH from DoH3"), c.max.doh3FallbackToDoh) { v ->
+                masterDnsCotten = masterDnsCotten.copy(max = masterDnsCotten.max.copy(doh3FallbackToDoh = v))
+            })
+        }
+
+        // --- Gate hint: CottenMax cannot run with a hard rate budget (engine rule).
+        if (c.hasUnsupportedMaxRateBudget) {
+            root.addView(caption(Strings.t("CottenMax can not run with a hard query rate limit. Set the rate limit to Off or use Legacy.")).apply {
+                setTextColor(ERROR_TEXT)
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
+        return root
+    }
+
+    /** Writes one numeric input back into the settings it belongs to. */
+    /**
+     * 3.4.51: the SlipNet block of the DNS editor.
+     *
+     * Same shape as [buildCottenSection] — the controls write straight into
+     * [masterDnsSlipnet] through a lambda, so nothing is lost when another
+     * engine is picked and this section is torn down. Only the fields that
+     * belong to the selected engine family are shown: the common DNS/MTU block,
+     * NoizDNS's stealth switch, VayDNS's nine knobs, Soar's discovery group, and
+     * the SSH group for the four `*_ssh` modes.
+     *
+     * There is deliberately NO encryption-method control here: these engines fix
+     * their own crypto (Noise+KCP for DNSTT/NoizDNS/VayDNS, X25519+ChaCha20-
+     * Poly1305 for Soar), so a selector would be a knob that does nothing.
+     */
+    /** The outline ring every DNS switch's track carries. */
+    private val dnsSwitchStroke: Int
+        get() = Sculpt.blend(DIVIDER, MUTED, 0.55f)
+
+    /** Checked/unchecked pair for a tint list. */
+    private fun dnsStates(on: Int, off: Int): android.content.res.ColorStateList =
+        android.content.res.ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(on, off),
+        )
+
+    /**
+     * The one DNS switch in the app, after PingNG's.
+     *
+     * Every DNS page builds its switches here — the Locked Profile block, the
+     * StormDNS/MasterDNS editor's Fast mode, the Advanced settings rows and the
+     * Export Profile dialog — so they cannot drift apart again. PingNG draws a
+     * plain Material 3 `Switch` at `Modifier.scale(0.8f)`, which leaves the
+     * layout box alone and shrinks the control inside it; `scaleX`/`scaleY` are
+     * the same thing in View terms. The state colours are the values measured
+     * off PingNG's own switches: an ON track that matches the segmented
+     * button's fill with a dark thumb, and the platform's Material 3 OFF pair.
+     * The outline ring around the track is this app's own.
+     *
+     * It has to live at class level: the callers sit in four different builders,
+     * and a helper local to one of them is exactly how the pages drifted apart.
+     */
+    private fun dnsSwitch(checked: Boolean): com.google.android.material.materialswitch.MaterialSwitch =
+        com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+            isChecked = checked
+            scaleX = DnsControlStyle.SWITCH_SCALE
+            scaleY = DnsControlStyle.SWITCH_SCALE
+            thumbTintList = dnsStates(
+                DnsControlStyle.SWITCH_THUMB_ON,
+                DnsControlStyle.SWITCH_THUMB_OFF,
+            )
+            trackTintList = dnsStates(
+                DnsControlStyle.SWITCH_TRACK_ON,
+                DnsControlStyle.SWITCH_TRACK_OFF,
+            )
+            // The real track outline: MaterialSwitch ships a track-decoration
+            // drawable for exactly this, so the OFF ring is a stroke around
+            // the track rather than a box drawn behind the whole control.
+            trackDecorationTintList = dnsStates(
+                Sculpt.lighten(palette.primary, 0.25f),
+                dnsSwitchStroke,
+            )
+        }
+
+    /**
+     * The SlipNet block of the profile editor, in SlipNet's own field order.
+     *
+     * The eight DNS modes are read top to bottom exactly as SlipNet's single
+     * column editor presents them (EditProfileScreen.kt, the normal-profile
+     * branch); the one row MSN-GUARD adds — the per-profile MTU — comes last,
+     * just before the form's shared Parallel/Fast rows and Save.
+     *
+     * [resolverHost] holds the form's shared Resolver source / list / import
+     * rows. SlipNet reads that group in the MIDDLE of its block, so the SAME
+     * views are re-parented in here — never a second copy — and go back to the
+     * bottom of the form for Storm/Cotten. That is why switching engines, or
+     * rebuilding for a visibility rule, never loses what was typed.
+     *
+     * Values live in [masterDnsSlipnet] and are written on every change, so
+     * rows are only added when they are shown: a hidden row can never carry
+     * stale text back into the saved profile.
+     */
+    private fun buildSlipNetSection(
+        onRebuild: () -> Unit,
+        resolverHost: LinearLayout,
+        /**
+         * 3.4.51: the LOCKED page's view of the same block.
+         *
+         * The prompt's rule is that a locked profile still gets its DNS and
+         * credential rows — the ones it can legitimately fix — and nothing else:
+         * no public key, no SSH key material, no SSH host/port, no MTU. Rather
+         * than write a parallel editor, the SAME builder filters its own rows
+         * here, so the locked page and the full editor can never drift apart.
+         */
+        lockedView: Boolean = false,
+        /** Locked view only: how many resolvers are stored but hidden, or -1. */
+        hiddenResolverCount: Int = -1,
+        /** Locked view only: whether the credential rows may be shown at all. */
+        allowCreds: Boolean = true,
+    ): LinearLayout {
+        val engine = masterDnsEngineValue
+        val s = masterDnsSlipnet
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // ---- 3.4.51 polish: this section's own contrast ramp -----------------
+        // The shared palette is tuned for the big dial screens, where a near
+        // black divider reads as a deliberate hairline. Inside a dense settings
+        // page it reads as NO border: the outline boxes carried #1C2429 strokes
+        // on a #04070B canvas, so a field had no visible edge, and the captions
+        // sat at the same value as the dimmest helper text. These three locals
+        // lift only this section; the rest of the app keeps its palette.
+        val dnsStroke = dnsSwitchStroke
+        val dnsMuted = Sculpt.lighten(MUTED, 0.22f)
+        val dnsAccent = if (palette == AppAppearance.ORBIT) palette.neonBlue else palette.primary
+
+        // dnsStates() and dnsSwitch() are class members now: the StormDNS
+        // editor, the Advanced settings rows and the Export Profile dialog all
+        // build the very same switch, so the one definition cannot live here.
+
+        fun caption(text: String): TextView = label(text, 12f, dnsMuted, TypefaceStyle.REGULAR)
+        /** The locked page's two block headings, in the editor's section style. */
+        fun sectionTitle(text: String): TextView =
+            label(text, 14f, dnsAccent, TypefaceStyle.MEDIUM).apply { setPadding(0, dp(18), 0, 0) }
+        fun group(title: String, control: View): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(12), 0, 0)
+                if (title.isNotEmpty()) addView(caption(title))
+                addView(control, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = if (title.isEmpty()) 0 else dp(4) })
+            }
+        fun outline(): com.google.android.material.textfield.TextInputLayout =
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                isHintEnabled = false
+                boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                boxStrokeColor = dnsBoxStroke(dnsStroke)
+            }
+
+        /** Free-text field; [onChange] sees every keystroke. */
+        fun text(
+            title: String,
+            initial: String,
+            multiline: Boolean = false,
+            password: Boolean = false,
+            onChange: (String) -> Unit,
+        ): LinearLayout {
+            val box = outline()
+            // A locked page shows the credentials it may edit masked, with the
+            // platform's own show/hide eye — the same control the password
+            // prompt uses, not a new one.
+            if (password && lockedView) {
+                box.endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+            }
+            val edit = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                setText(initial)
+                setTextColor(INK)
+                textSize = 14f
+                inputType = when {
+                    multiline -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    password -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    else -> InputType.TYPE_CLASS_TEXT
+                }
+                if (multiline) {
+                    minLines = 3
+                    gravity = Gravity.TOP or Gravity.START
+                } else setSingleLine(true)
+                // RTL: hosts, domains, DoH URLs and keys are LTR content, so the
+                // direction is pinned for both shapes; only single-line fields
+                // also move to the left edge — a wrapped PEM block keeps its
+                // start edge so it does not look ragged.
+                textDirection = android.view.View.TEXT_DIRECTION_LTR
+                if (!multiline) gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            }
+            box.addView(edit)
+            edit.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {
+                    onChange(c?.toString().orEmpty())
+                }
+                override fun afterTextChanged(e: android.text.Editable?) {}
+            })
+            return group(title, box)
+        }
+
+        /** Integer field with its accepted range as a caption. */
+        fun number(
+            title: String,
+            value: Int,
+            range: IntRange,
+            hint: String = "",
+            onChange: (Int) -> Unit,
+        ): LinearLayout {
+            val box = outline()
+            val edit = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                setText(value.toString())
+                setTextColor(INK)
+                textSize = 14f
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setSingleLine(true)
+                // RTL: a number is LTR content. With the page in Persian the box
+                // resolves its own start to the right edge, so "100" and a port
+                // looked mirrored against the label; pin direction and edge.
+                textDirection = android.view.View.TEXT_DIRECTION_LTR
+                gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            }
+            box.addView(edit)
+            // The caption states the range, so an out-of-range keystroke must
+            // never reach the state: normalized() clamps it later, which leaves
+            // the field showing one number while the profile holds another.
+            box.isErrorEnabled = true
+            edit.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {
+                    val raw = c?.toString().orEmpty()
+                    if (raw.isBlank()) {
+                        box.error = null
+                        return
+                    }
+                    val n = raw.toIntOrNull() ?: return
+                    if (n !in range) {
+                        box.error = Strings.tf("Range %s to %s", range.first, range.last)
+                        return
+                    }
+                    box.error = null
+                    onChange(n)
+                }
+                override fun afterTextChanged(e: android.text.Editable?) {}
+            })
+            val wrap = group(title, box)
+            val note = hint.ifBlank { Strings.tf("Range %s to %s", range.first, range.last) }
+            wrap.addView(caption(note).apply { setPadding(0, dp(2), 0, 0) })
+            return wrap
+        }
+
+        /** Dropdown over a value list; the label list is shown, the value is stored. */
+        fun choice(
+            title: String,
+            labels: List<String>,
+            values: List<String>,
+            selected: String,
+            onChange: (String) -> Unit,
+        ): LinearLayout {
+            val index = values.indexOf(selected).coerceAtLeast(0)
+            val box = masterDnsDropdown(labels, index) { pos ->
+                onChange(values.getOrElse(pos) { values.first() })
+            }
+            return group(title, box)
+        }
+
+        fun toggle(title: String, checked: Boolean, note: String = "", onChange: (Boolean) -> Unit): LinearLayout {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(label(title, 13f, INK, TypefaceStyle.REGULAR), LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ))
+            val sw = dnsSwitch(checked).apply {
+                setOnCheckedChangeListener { _, value -> onChange(value) }
+            }
+            row.addView(sw)
+            val wrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(12), 0, 0)
+                addView(row)
+            }
+            if (note.isNotEmpty()) wrap.addView(caption(note).apply { setPadding(0, dp(2), 0, 0) })
+            return wrap
+        }
+
+        /**
+         * SlipNet-style segmented picker: every option is a button on one line,
+         * the active one filled. Presentation only — the value handed back is
+         * the same id the dropdown used to store.
+         */
+        fun segmented(
+            title: String,
+            labels: List<String>,
+            selectedIndex: Int,
+            onPick: (Int) -> Unit,
+        ): LinearLayout {
+            var sel = selectedIndex
+            val buttons = ArrayList<TextView>()
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val radius = DnsControlStyle.BUTTON_CORNER_DP
+            fun paint() {
+                buttons.forEachIndexed { i, b ->
+                    val active = i == sel
+                    val fill = if (active) DnsControlStyle.SELECTED_BACKGROUND else SURFACE_VARIANT
+                    b.background = roundedBackground(fill, radius, fill)
+                    b.setTextColor(if (active) DnsControlStyle.SELECTED_TEXT else INK)
+                    // Re-register the focus ring with this row's own fill and
+                    // radius: the shared button helper stamped a 16dp rectangle
+                    // at creation, and a focused pill must not fall back to it.
+                    b.highlightOnFocus(radius, fill, fill)
+                }
+            }
+            labels.forEachIndexed { i, name ->
+                val b = createSettingsButton(name) {
+                    if (sel != i) {
+                        sel = i
+                        paint()
+                        onPick(i)
+                    }
+                }.apply {
+                    // PingNG's plain Material 3 button: a 13sp label with 24dp
+                    // horizontal padding inside a 40dp pill. The shared helper
+                    // keeps sizing the rest of the app, so the DNS overrides
+                    // live here instead of in it.
+                    textSize = DnsControlStyle.BUTTON_TEXT_SP
+                    setPadding(
+                        dp(DnsControlStyle.BUTTON_H_PADDING_DP),
+                        dp(DnsControlStyle.BUTTON_V_PADDING_DP),
+                        dp(DnsControlStyle.BUTTON_H_PADDING_DP),
+                        dp(DnsControlStyle.BUTTON_V_PADDING_DP),
+                    )
+                    layoutParams = LinearLayout.LayoutParams(0, dp(DnsControlStyle.BUTTON_HEIGHT_DP), 1f).apply {
+                        if (i > 0) marginStart = dp(DnsControlStyle.BUTTON_GAP_DP)
+                    }
+                }
+                buttons.add(b)
+                line.addView(b)
+            }
+            paint()
+            return group(title, line)
+        }
+
+        /**
+         * DNS Query Size — SlipNet's picker, not a bare number field.
+         *
+         * One sheet, not two. The presets and Custom are radio rows on the same
+         * dialog, the stored size is already ticked when it opens, and nothing
+         * is written until OK — so Cancel really means no change, and a Custom
+         * value outside the row's range keeps the sheet open and says why
+         * instead of saving something else.
+         */
+        fun querySizePicker(
+            title: String,
+            value: Int,
+            fullValue: Int,
+            range: IntRange,
+            onChange: (Int) -> Unit,
+        ): LinearLayout {
+            var current = value
+            val box = outline()
+            val fieldView = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                isFocusable = false
+                isClickable = true
+                isCursorVisible = false
+                textSize = 14f
+                setSingleLine(true)
+                setTextColor(INK)
+            }
+            fun text(): String =
+                if (current == fullValue) Strings.t("Full") else current.toString()
+            fun summary(): String =
+                if (current == fullValue) Strings.t("Full capacity — fastest, largest queries")
+                else Strings.tf("%d bytes per query", current)
+            fieldView.setText(text())
+            box.addView(fieldView)
+            val note = caption(summary())
+            val wrap = group(title, box)
+            wrap.addView(note.apply { setPadding(0, dp(2), 0, 0) })
+
+            // Full always applies: it is the engine's own "no cap" sentinel.
+            // A numeric preset appears only when this row's range can take it,
+            // because offering Soar a 50 that silently became 64 was a lie on
+            // the row.
+            val presets = intArrayOf(fullValue, 100, 80, 60, 50)
+                .distinct()
+                .filter { it == fullValue || it in range }
+
+            fun showPicker() {
+                val radios = ArrayList<android.widget.RadioButton>()
+                val customIndex = presets.size
+                var chosen = when {
+                    current == fullValue -> 0
+                    presets.contains(current) -> presets.indexOf(current)
+                    else -> customIndex
+                }
+                val sheet = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(2), dp(20), 0)
+                }
+                sheet.addView(label(
+                    Strings.tf("Bytes per query (%s to %s).", range.first, range.last),
+                    12f, dnsMuted, TypefaceStyle.REGULAR,
+                ).apply { setPadding(0, 0, 0, dp(6)) })
+
+                // The platform's own ripple, so a tappable row looks tappable.
+                fun rippleRow(view: View) {
+                    val out = android.util.TypedValue()
+                    view.context.theme.resolveAttribute(
+                        android.R.attr.selectableItemBackground, out, true,
+                    )
+                    view.setBackgroundResource(out.resourceId)
+                }
+
+                val customEdit = com.google.android.material.textfield.TextInputEditText(this).apply {
+                    inputType = InputType.TYPE_CLASS_NUMBER
+                    // As many digits as this row's own ceiling needs: 3 for
+                    // Soar's 253, 4 for the payload row's 1500. A flat 3 would
+                    // make this row's own maximum untypable.
+                    filters = arrayOf(
+                        android.text.InputFilter.LengthFilter(range.last.toString().length.coerceAtLeast(2)),
+                    )
+                    setSingleLine(true)
+                    textSize = 14f
+                    setTextColor(INK)
+                    hint = Strings.tf("%s–%s", range.first, range.last)
+                    setHintTextColor(dnsMuted)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = roundedBackground(palette.surfaceVariant, 8, dnsStroke)
+                    // Empty unless the stored size is a real number that is not
+                    // one of the presets — 0 is never offered as a custom value.
+                    if (current != fullValue && !presets.contains(current)) setText(current.toString())
+                }
+                val customError = label("", 12f, palette.error, TypefaceStyle.REGULAR).apply {
+                    visibility = View.GONE
+                    setPadding(0, dp(2), 0, 0)
+                }
+
+                fun paint() {
+                    radios.forEachIndexed { i, radio -> radio.isChecked = i == chosen }
+                    // Only the Custom radio unlocks its field.
+                    customEdit.isEnabled = chosen == customIndex
+                    customEdit.alpha = if (customEdit.isEnabled) 1f else 0.45f
+                }
+
+                fun addRow(index: Int, heading: String, subtitle: String?, control: View?) {
+                    val row = LinearLayout(this)
+                    row.orientation = LinearLayout.HORIZONTAL
+                    row.gravity = Gravity.CENTER_VERTICAL
+                    row.isClickable = true
+                    row.isFocusable = true
+                    row.setPadding(dp(2), dp(8), dp(2), dp(8))
+                    rippleRow(row)
+                    val radio = android.widget.RadioButton(this).apply {
+                        isClickable = false
+                        isFocusable = false
+                        buttonTintList = dnsStates(dnsAccent, dnsStroke)
+                    }
+                    radios.add(radio)
+                    row.addView(radio)
+                    val column = LinearLayout(this)
+                    column.orientation = LinearLayout.VERTICAL
+                    column.addView(label(heading, 14f, INK, TypefaceStyle.REGULAR))
+                    if (subtitle != null) {
+                        column.addView(label(subtitle, 12f, dnsMuted, TypefaceStyle.REGULAR))
+                    }
+                    if (control != null) column.addView(control)
+                    row.addView(column, LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                    ))
+                    row.setOnClickListener {
+                        chosen = index
+                        customError.visibility = View.GONE
+                        paint()
+                    }
+                    sheet.addView(row)
+                }
+
+                val subtitleFor = mapOf(
+                    fullValue to Strings.t("Full capacity — fastest, largest queries"),
+                    100 to Strings.t("large, good balance"),
+                    80 to Strings.t("medium, less conspicuous"),
+                    60 to Strings.t("small, stealthier"),
+                    50 to Strings.t("minimum, most stealthy"),
+                )
+                presets.forEachIndexed { i, preset ->
+                    addRow(
+                        i,
+                        if (preset == fullValue) Strings.t("Full") else preset.toString(),
+                        subtitleFor[preset],
+                        null,
+                    )
+                }
+                addRow(customIndex, Strings.t("Custom"), null, customEdit)
+                sheet.addView(customError)
+                paint()
+
+                val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                    .setTitle(title)
+                    .setView(sheet)
+                    .setNegativeButton(Strings.t("Cancel"), null)
+                    .setPositiveButton(Strings.t("OK"), null)
+                    .create()
+                dialog.setOnShowListener {
+                    // Installing this after show() replaces the dialog's own
+                    // dismiss-first listener: that is what lets an invalid
+                    // Custom value keep the sheet open and explain itself.
+                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val picked = if (chosen == customIndex) {
+                            val n = customEdit.text?.toString()?.trim()?.toIntOrNull()
+                            if (n == null || n !in range) {
+                                customError.text = Strings.tf(
+                                    "Bytes per query (%s to %s).", range.first, range.last,
+                                )
+                                customError.visibility = View.VISIBLE
+                                null
+                            } else n
+                        } else presets[chosen]
+                        if (picked != null) {
+                            current = picked
+                            fieldView.setText(text())
+                            note.text = summary()
+                            onChange(current)
+                            dialog.dismiss()
+                        }
+                    }
+                    dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                        // Nothing was written before OK, so Cancel is only a close.
+                        dialog.dismiss()
+                    }
+                }
+                dialog.show()
+                // The sheet is built from plain views, so it does not inherit the
+                // activity's window direction: on a phone whose system locale is not
+                // Persian the sheet opened LTR even with the app in fa. mirrorDialog
+                // pins the dialog's own layout direction to the app language.
+                mirrorDialog(dialog)
+            }
+
+            fieldView.setOnClickListener { showPicker() }
+            // SlipNet marks an opening row with a chevron; without one this row
+            // reads as a plain number field and nobody taps it. It rides the
+            // TextInputLayout's own end icon so the ripple, tint and inset are
+            // the platform's, and it forwards the tap to the same picker.
+            box.endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_CUSTOM
+            box.setEndIconDrawable(R.drawable.ic_chevron_right)
+            box.setEndIconTintList(android.content.res.ColorStateList.valueOf(dnsMuted))
+            box.setEndIconOnClickListener { showPicker() }
+            // The whole row opens the picker, not only the box inside it.
+            wrap.setOnClickListener { showPicker() }
+            return wrap
+        }
+
+        val ssh = MasterDnsConfigs.isSshMode(engine)
+        val noiz = engine == MasterDnsConfigs.ENGINE_SAYEDNS || engine == MasterDnsConfigs.ENGINE_SAYEDNS_SSH
+        val vay = MasterDnsConfigs.isVaydns(engine)
+        val soar = MasterDnsConfigs.isSoar(engine)
+
+        // ---- live-updating holder: every control below writes through this ----
+        fun update(block: (SlipNetSettings) -> SlipNetSettings) {
+            masterDnsSlipnet = block(masterDnsSlipnet).normalized()
+        }
+
+        /**
+         * A rebuild detaches every row, including the control that just fired,
+         * so it runs from the main loop after that control finished dispatching.
+         * Typing in a text field never calls this — only dropdowns and switches
+         * that change what is visible do.
+         */
+        fun rebuildSoon() {
+            // The caller's hook already posts (see rebuildCottenSection), so the
+            // control that asked for this finishes dispatching first.
+            onRebuild()
+        }
+
+        // ---- the visibility rules, one named decision each (D1-D7) ----
+        // D1: DoH answers from dohUrl alone, so the resolver group is pointless
+        // there (SlipNetEngine.dnsAddress returns dohUrl before reading a list).
+        val doh = !soar && s.dnsTransport == SlipNetSettings.TRANSPORT_DOH
+        val boxTokenCount = SlipNetSettings.resolverTokens(
+            masterDnsEditorFields["resolvers"]?.text?.toString().orEmpty(),
+        ).size
+        // D2: a built-in list stands for thousands of resolvers; a custom box
+        // for exactly as many as it holds. SlipNet's test is "the string holds
+        // a comma", which is the same question.
+        val resolverCount =
+            if (MasterDnsResolvers.isBuiltIn(masterDnsResolverSource)) Int.MAX_VALUE else boxTokenCount
+        val manyResolvers = !doh && !soar && resolverCount > 1
+        val showSpread = manyResolvers && s.resolverMode == SlipNetSettings.MODE_ROUND_ROBIN
+        // D5: VayDNS has no authoritative mode — the engine never calls
+        // SetAuthoritativeMode for it, and SlipNet's editor has no such row.
+        val showAuthoritative = !soar && !vay
+        // D4: with authoritative on, auto-tune is not offered.
+        val showAutoTune = !soar && !(showAuthoritative && s.dnsttAuthoritative)
+        // D3: auto-tune already picks the payload size.
+        val showPayload = !soar && !s.dnsAutoTune
+        // D6: same for VayDNS's name length and rate limit.
+        val showVaySizing = !s.dnsAutoTune
+        // Remembered so losing focus on the resolver box can tell whether the
+        // D2 gate needs re-evaluating (typing itself must never rebuild).
+        masterDnsResolverCountAtBuild = boxTokenCount
+
+        // ---- rows, built once and placed below in SlipNet's order ----
+        val rows = ArrayList<View>()
+
+        val publicKeyRow = text(
+            Strings.t("Public key"), s.publicKey, multiline = true,
+        ) { raw -> update { it.copy(publicKey = raw.trim()) } }
+        publicKeyRow.addView(caption(if (soar) {
+            Strings.t("Soar: Ed25519 public key from `soar-server pubkey` (base64 or hex).")
+        } else {
+            Strings.t("64 hex characters (the server's Noise public key).")
+        }).apply { setPadding(0, dp(2), 0, 0) })
+
+        // SlipNet's line: four transport buttons side by side, not a dropdown.
+        val transportRow = segmented(
+            Strings.t("DNS transport"), listOf("UDP", "TCP", "DoT", "DoH"),
+            SlipNetSettings.TRANSPORTS.indexOf(s.dnsTransport).coerceAtLeast(0),
+        ) { picked ->
+            update { it.copy(dnsTransport = SlipNetSettings.TRANSPORTS.getOrElse(picked) { SlipNetSettings.TRANSPORT_UDP }) }
+            rebuildSoon()
+        }
+
+        // DoH server presets: SlipNet's own 29, then "Custom URL…". Picking one
+        // only writes dohUrl — no new model field and no new link column.
+        val dohLabels = SlipNetSettings.DOH_PRESETS.map { it.first } + Strings.t("Custom URL…")
+        val dohIndex = SlipNetSettings.dohPresetIndex(s.dohUrl)
+            .let { if (it < 0) dohLabels.lastIndex else it }
+        val dohServerRow = group(Strings.t("DoH server"), masterDnsDropdown(dohLabels, dohIndex) { pos ->
+            val preset = SlipNetSettings.DOH_PRESETS.getOrNull(pos)
+            update { cur ->
+                when {
+                    preset != null -> cur.copy(dohUrl = preset.second)
+                    // "Custom URL…" over a hand-typed address keeps it.
+                    SlipNetSettings.dohPresetIndex(cur.dohUrl) < 0 -> cur
+                    else -> cur.copy(dohUrl = "")
+                }
+            }
+            // No rebuild: this dropdown only writes dohUrl, and both DoH rows
+            // stay on screen regardless of which preset is chosen.
+        })
+
+        val dohUrlRow = text(Strings.t("DoH URL"), s.dohUrl) { raw ->
+            update { it.copy(dohUrl = raw.trim()) }
+        }
+        dohUrlRow.addView(caption(Strings.tf("Blank means %s", SlipNetSettings.DEFAULT_DOH_URL))
+            .apply { setPadding(0, dp(2), 0, 0) })
+
+        // SlipNet's two buttons. Reliable = fanout, Fast = round-robin: same
+        // stored ids, presentation only.
+        val resolverModeRow = segmented(
+            Strings.t("Resolver mode"), listOf(Strings.t("Reliable"), Strings.t("Fast")),
+            SlipNetSettings.RESOLVER_MODES.indexOf(s.resolverMode).coerceAtLeast(0),
+        ) { picked ->
+            update { it.copy(resolverMode = SlipNetSettings.RESOLVER_MODES.getOrElse(picked) { SlipNetSettings.MODE_FANOUT }) }
+            rebuildSoon()
+        }
+
+        val spreadRow = number(Strings.t("Round-robin spread"), s.rrSpreadCount, 1..64) { n ->
+            update { it.copy(rrSpreadCount = n) }
+        }
+
+        val authoritativeRow = toggle(
+            Strings.t("Authoritative mode"), s.dnsttAuthoritative,
+            note = Strings.t("Aggressive query rate — only for your own server."),
+        ) { on ->
+            update { it.copy(dnsttAuthoritative = on) }
+            // D4 only: this switch decides whether Auto-tune is offered at all.
+            val was = showAuthoritative && s.dnsttAuthoritative
+            val now = showAuthoritative && on
+            if (was != now) rebuildSoon()
+        }
+
+        // Declared before the auto-tune switch so that switch can hide it in
+        // place instead of asking for a full rebuild.
+        val payloadRow = querySizePicker(
+            Strings.t("DNS Query Size"), s.dnsPayloadSize, 0, 0..1500,
+        ) { n -> update { it.copy(dnsPayloadSize = n) } }
+
+        val autoTuneRow = toggle(
+            Strings.t("Auto-tune sizes"), s.dnsAutoTune,
+            note = Strings.t("Probe the resolvers first and adopt the largest name that answers."),
+        ) { on ->
+            update { it.copy(dnsAutoTune = on) }
+            // D3/D6: the query-size rows follow this switch. The row on screen
+            // hides at once so the finger sees the result; the delayed rebuild
+            // then puts back the ones that were never built (auto-tune on skips
+            // them), and the switch finishes its own animation first.
+            payloadRow.visibility = if (on) View.GONE else View.VISIBLE
+            rebuildSoon()
+        }
+
+        val stealthRow = toggle(
+            Strings.t("Stealth mode"), s.noizdnsStealth,
+            note = Strings.t("Trades speed for DPI resistance: jitter, slow polling, cover traffic."),
+        ) { on -> update { it.copy(noizdnsStealth = on) } }
+
+        // ---- VayDNS ----
+        val vayCompatRow = toggle(
+            Strings.t("DNSTT compatibility"), s.vaydnsDnsttCompat,
+        ) { on -> update { it.copy(vaydnsDnsttCompat = on) } }
+
+        val recordTypeRow = choice(
+            Strings.t("Record type"),
+            SlipNetSettings.RECORD_TYPES.map { it.uppercase() },
+            SlipNetSettings.RECORD_TYPES, s.vaydnsRecordType,
+        ) { picked -> update { it.copy(vaydnsRecordType = picked) } }
+
+        val maxQnameRow = number(
+            Strings.t("Max QNAME length"), s.vaydnsMaxQnameLen, 0..255,
+            hint = Strings.tf("0 uses the engine default of %s.", SlipNetSettings.DEFAULT_VAYDNS_MAX_QNAME),
+        ) { n -> update { it.copy(vaydnsMaxQnameLen = n) } }
+
+        val rpsRow = number(Strings.t("Queries per second"), s.vaydnsRps, 0..100000,
+            hint = Strings.t("0 means unlimited.")) { n -> update { it.copy(vaydnsRps = n) } }
+
+        val idleRow = number(Strings.t("Idle timeout (s)"), s.vaydnsIdleTimeout, 0..86400,
+            hint = Strings.t("smux session idle timeout. 0 uses the engine default.")) { n ->
+            update { it.copy(vaydnsIdleTimeout = n) }
+        }
+
+        val keepaliveRow = number(Strings.t("Keepalive (s)"), s.vaydnsKeepalive, 0..86400,
+            hint = Strings.t("smux keepalive interval. 0 uses the engine default.")) { n ->
+            update { it.copy(vaydnsKeepalive = n) }
+        }
+
+        val udpTimeoutRow = number(Strings.t("UDP timeout (ms)"), s.vaydnsUdpTimeout, 0..60000,
+            hint = Strings.t("Per-query response timeout. 0 uses the engine default.")) { n ->
+            update { it.copy(vaydnsUdpTimeout = n) }
+        }
+
+        val maxLabelsRow = number(Strings.t("Max data labels"), s.vaydnsMaxNumLabels, 0..64,
+            hint = Strings.t("0 means unlimited.")) { n -> update { it.copy(vaydnsMaxNumLabels = n) } }
+
+        val clientIdRow = number(Strings.t("Client ID size"), s.vaydnsClientIdSize, 0..8,
+            hint = Strings.t("Bytes. 0 uses the engine default of 2.")) { n ->
+            update { it.copy(vaydnsClientIdSize = n) }
+        }
+
+        // ---- Soar ----
+        val discoveryRow = toggle(
+            Strings.t("Resolver discovery"), s.soarDiscovery,
+            note = Strings.t("Let Soar probe resolver candidates itself."),
+        ) { on ->
+            update { it.copy(soarDiscovery = on) }
+            rebuildSoon()
+        }
+
+        val discoveryListRow = choice(
+            Strings.t("Discovery list"),
+            listOf(Strings.t("Soar lists"), Strings.t("App list"), Strings.t("Custom")),
+            SlipNetSettings.DISCOVERY_LISTS, s.soarDiscoveryList,
+        ) { picked ->
+            update { it.copy(soarDiscoveryList = picked) }
+            rebuildSoon()
+        }
+
+        // SlipNet shows the country for its bundled lists only, and the custom
+        // box for the custom list only.
+        val countryRow = choice(
+            Strings.t("Discovery country"),
+            listOf(Strings.t("Global"), "IR", "RU", "CN"),
+            SlipNetSettings.SOAR_COUNTRIES, s.soarCountry,
+        ) { picked -> update { it.copy(soarCountry = picked) } }
+
+        val customCandidatesRow = text(
+            Strings.t("Custom candidates"), s.soarDiscoveryCustom, multiline = true,
+        ) { raw -> update { it.copy(soarDiscoveryCustom = raw) } }.apply {
+            addView(caption(Strings.t("IP or IP:port, one per line. Hostnames are refused."))
+                .apply { setPadding(0, dp(2), 0, 0) })
+        }
+
+        val tcp53Row = choice(
+            Strings.t("TCP/53 mode"),
+            listOf(Strings.t("Auto"), Strings.t("On"), Strings.t("Only"), Strings.t("Off")),
+            SlipNetSettings.TCP_MODES, s.soarTcpMode,
+        ) { picked -> update { it.copy(soarTcpMode = picked) } }
+
+        val querySizeRow = querySizePicker(
+            Strings.t("DNS Query Size"), s.soarQuerySize,
+            SlipNetSettings.MAX_SOAR_QUERY,
+            SlipNetSettings.MIN_SOAR_QUERY..SlipNetSettings.MAX_SOAR_QUERY,
+        ) { n -> update { it.copy(soarQuerySize = n) } }
+
+        // ---- SOCKS front (the modes that actually dial one) ----
+        val socksUsernameRow = text(
+            Strings.t("SOCKS username"), s.socksUsername,
+        ) { raw -> update { it.copy(socksUsername = raw.trim()) } }
+
+        val socksPasswordRow = text(
+            Strings.t("SOCKS password"), s.socksPassword, password = true,
+        ) { raw -> update { it.copy(socksPassword = raw) } }
+
+        // ---- SSH hop (the *_ssh modes only) ----
+        val sshUsernameRow = text(Strings.t("SSH username"), s.sshUsername) { raw ->
+            update { it.copy(sshUsername = raw.trim()) }
+        }
+        val sshPasswordRow = text(Strings.t("SSH password"), s.sshPassword, password = true) { raw ->
+            update { it.copy(sshPassword = raw) }
+        }
+        val sshPortRow = number(Strings.t("SSH port"), s.sshPort, 1..65535) { n ->
+            update { it.copy(sshPort = n) }
+        }
+        val sshHostRow = text(Strings.t("SSH host"), s.sshHost) { raw ->
+            update { it.copy(sshHost = raw.trim()) }
+        }.apply {
+            addView(caption(Strings.t("As seen from the DNS server; 127.0.0.1 means the same box."))
+                .apply { setPadding(0, dp(2), 0, 0) })
+        }
+
+        val sshAuthRow = choice(
+            Strings.t("SSH authentication"),
+            // Deliberately spelled out: a bare "Password" label in this file is
+            // what the Foxy parity guard forbids, and "Password auth" is the
+            // clearer wording in an SSH context anyway.
+            listOf(Strings.t("Password auth"), Strings.t("Key auth")),
+            SlipNetSettings.AUTH_TYPES, s.sshAuthType,
+        ) { picked ->
+            update { it.copy(sshAuthType = picked) }
+            rebuildSoon()
+        }
+
+        val sshKeyRow = text(
+            Strings.t("Private key (PEM)"), s.sshPrivateKey, multiline = true,
+        ) { raw -> update { it.copy(sshPrivateKey = raw) } }.let { keyGroup ->
+            val keyBox = keyGroup.getChildAt(1)
+                as com.google.android.material.textfield.TextInputLayout
+            val keyEdit = keyBox.editText  // Use Material accessor; getChildAt(0) is an internal FrameLayout
+            val importButton = createSettingsButton(Strings.t("Import Key File")) {
+                if (keyEdit != null) {
+                    masterDnsKeyImportTarget = keyEdit
+                    importMasterDnsPrivateKey()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44),
+                ).apply { topMargin = dp(6) }
+            }
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(keyGroup)
+                addView(importButton)
+            }
+        }
+
+        val sshPassphraseRow = text(
+            Strings.t("Key passphrase"), s.sshKeyPassphrase, password = true,
+        ) { raw -> update { it.copy(sshKeyPassphrase = raw) } }
+
+        // SlipNet's own warning (EditProfileScreen.kt:2785): a stock
+        // soar-server refuses a dial into 127.0.0.1. Display only.
+        val soarSshWarningRow = label(
+            Strings.tf("The Soar server connects to SSH at 127.0.0.1:%s. Run soar-server with -allow-private and -allow-ports including the SSH port, or it refuses the connection.", s.sshPort),
+            12f, MUTED, TypefaceStyle.REGULAR,
+        ).apply { setPadding(0, dp(12), 0, 0) }
+
+        // MSN-GUARD's own addition, last as agreed: the per-profile MTU.
+        val mtuRow = number(
+            Strings.t("Tunnel MTU"), s.tunMtu,
+            SlipNetSettings.MIN_TUN_MTU..SlipNetSettings.MAX_TUN_MTU,
+        ) { n -> update { it.copy(tunMtu = n) } }
+
+        // ---- the block, in SlipNet's order ----
+        // The resolver rows may still be parented to the form body (the
+        // Storm/Cotten order); detach before they move in here.
+        (resolverHost.parent as? ViewGroup)?.removeView(resolverHost)
+
+        if (lockedView) {
+            root.addView(sectionTitle(Strings.t("DNS Settings")))
+            root.addView(label(
+                Strings.t("You can change DNS settings. Other profile details are locked."),
+                12f, MUTED, TypefaceStyle.REGULAR,
+            ).apply { setPadding(0, dp(4), 0, 0) })
+        }
+
+        // The public key is the profile's identity, never a locked profile's to edit.
+        if (!lockedView) rows.add(publicKeyRow)
+        if (!soar) {
+            rows.add(transportRow)
+            // D1: DoH reads dohUrl, so the preset picker and URL replace the
+            // resolver group on the same line of the form.
+            if (doh) {
+                rows.add(dohServerRow)
+                rows.add(dohUrlRow)
+            }
+        }
+        if (!doh) {
+            if (lockedView && hiddenResolverCount >= 0) {
+                // The list was hidden by whoever sent this profile: the count is
+                // all a locked page may print, and Save must not touch it.
+                rows.add(label(
+                    Strings.tf("%d resolvers (hidden)", hiddenResolverCount),
+                    13f, MUTED, TypefaceStyle.REGULAR,
+                ).apply { setPadding(0, dp(12), 0, 0) })
+            } else {
+                rows.add(resolverHost)
+            }
+        }
+        if (manyResolvers) rows.add(resolverModeRow)
+        if (showSpread) rows.add(spreadRow)
+        if (vay) {
+            // VayDNS: its own group, then the sizing rows SlipNet also has.
+            rows.add(vayCompatRow)
+            rows.add(recordTypeRow)
+            if (showAutoTune) rows.add(autoTuneRow)
+            if (showPayload) rows.add(payloadRow)
+            if (showVaySizing) {
+                rows.add(maxQnameRow)
+                rows.add(rpsRow)
+            }
+            rows.add(idleRow)
+            rows.add(keepaliveRow)
+            rows.add(udpTimeoutRow)
+            rows.add(maxLabelsRow)
+            rows.add(clientIdRow)
+        } else if (soar) {
+            rows.add(discoveryRow)
+            if (s.soarDiscovery) {
+                rows.add(discoveryListRow)
+                if (s.soarDiscoveryList == SlipNetSettings.LIST_SOAR) rows.add(countryRow)
+                if (s.soarDiscoveryList == SlipNetSettings.LIST_CUSTOM) rows.add(customCandidatesRow)
+            }
+            rows.add(tcp53Row)
+            rows.add(querySizeRow)
+        } else {
+            // DNSTT and NoizDNS share this block; Stealth is NoizDNS's alone.
+            if (showAuthoritative) rows.add(authoritativeRow)
+            if (showAutoTune) rows.add(autoTuneRow)
+            if (showPayload) rows.add(payloadRow)
+            if (noiz) rows.add(stealthRow)
+        }
+        // D7: Soar's bridge takes no SOCKS credentials, and the SSH modes dial
+        // through SlipNetSsh instead — neither reads this pair.
+        if (!ssh && !soar && allowCreds) {
+            if (lockedView) root.addView(sectionTitle(Strings.t("Credentials")))
+            rows.add(socksUsernameRow)
+            rows.add(socksPasswordRow)
+        }
+        if (ssh && allowCreds) {
+            if (soar && !lockedView) rows.add(soarSshWarningRow)
+            if (lockedView) root.addView(sectionTitle(Strings.t("Credentials")))
+            rows.add(sshUsernameRow)
+            rows.add(sshPasswordRow)
+            // 3.4.51: the port, the host, the auth mode and the key material are
+            // not a locked profile's to change — only which account it dials as.
+            if (!lockedView) {
+                rows.add(sshPortRow)
+                rows.add(sshHostRow)
+                rows.add(sshAuthRow)
+                if (s.sshAuthType == SlipNetSettings.AUTH_KEY) {
+                    rows.add(sshKeyRow)
+                    rows.add(sshPassphraseRow)
+                }
+            }
+        }
+        // 3.4.61: the tunnel MTU is a performance knob, not identity, so a
+        // locked page may change it too — the five hidden rows are the identity
+        // block and nothing else.
+        rows.add(mtuRow)
+
+        rows.forEach { root.addView(it) }
+        return root
+    }
+
+    private fun withCottenNumber(
+        settings: CottenDnsSettings, key: String, value: Int,
+    ): CottenDnsSettings {
+        if (key == "backgroundScanParallelism") {
+            return settings.copy(backgroundScanParallelism = value)
+        }
+        if (key == "resolverDoTPort") return settings.copy(resolverDoTPort = value)
+        if (key == "resolverDoHPort") return settings.copy(resolverDoHPort = value)
+        val m = settings.max
+        val next = when (key) {
+            "lowReductionPercent" -> m.copy(lowReductionPercent = value)
+            "failoverAfterMs" -> m.copy(failoverAfterMs = value)
+            "safeQName" -> m.copy(safeQName = value)
+            "maxQName" -> m.copy(maxQName = value)
+            "maxAnswer" -> m.copy(maxAnswer = value)
+            "maxPathWindow" -> m.copy(maxPathWindow = value)
+            "maxInflight" -> m.copy(maxInflight = value)
+            "fecDataShards" -> m.copy(fecDataShards = value)
+            "fecParityShards" -> m.copy(fecParityShards = value)
+            "sessionIdleMs" -> m.copy(sessionIdleMs = value)
+            "holdMs" -> m.copy(holdMs = value)
+            "discoverySampleRanges" -> m.copy(discoverySampleRanges = value)
+            "discoveryWant" -> m.copy(discoveryWant = value)
+            "discoveryConcurrency" -> m.copy(discoveryConcurrency = value)
+            "discoveryPaceMs" -> m.copy(discoveryPaceMs = value)
+            "dnsPaddingBlockSize" -> m.copy(dnsPaddingBlockSize = value)
+            else -> return settings
+        }
+        return settings.copy(max = next)
+    }
+    private var masterDnsEditorExisting: MasterDnsConfigs.Config? = null
+
+    /** The six DATA_ENCRYPTION_METHOD values, Basic's dropdown source. */
+    private fun masterDnsMethodLabels(): List<String> = listOf(
+        Strings.t("None"), "XOR", "ChaCha20", "AES-128-GCM", "AES-192-GCM", "AES-256-GCM",
+    )
+
+    /**
+     * One tab: title + a 2dp underline that marks the selection.
+     *
+     * A plain TabRow, not a coloured pill — the pill was invented here and is
+     * not what the reference does.
+     */
+    private fun masterDnsTabButton(title: String): LinearLayout {
+        val text = label(title, 14f, MUTED, TypefaceStyle.MEDIUM).apply {
+            gravity = Gravity.CENTER
+        }
+        val indicator = View(this).apply {
+            setBackgroundColor(palette.primary)
+            visibility = View.INVISIBLE
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            addView(text, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)))
+            addView(indicator, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)))
+        }
+    }
+
+    private fun masterDnsStyleTab(tab: LinearLayout, active: Boolean) {
+        (tab.getChildAt(0) as? TextView)?.setTextColor(if (active) INK else MUTED)
+        tab.getChildAt(1)?.visibility = if (active) View.VISIBLE else View.INVISIBLE
+    }
+
+    /**
+     * An ArrayAdapter that never narrows its list.
+     *
+     * AutoCompleteTextView runs the adapter's Filter on the field's current
+     * text before showing the popup, and ArrayAdapter keeps only the rows whose
+     * text starts with that value. A menu pre-filled with "AES-128-GCM" was
+     * therefore a one-row menu, and the click reported that row's position in
+     * the one-row list — 0 — so picking AES-128-GCM stored 0 (None). This
+     * filter publishes every row, so the popup always offers every choice.
+     */
+    private class FullListAdapter(
+        context: android.content.Context, items: List<String>,
+    ) : android.widget.ArrayAdapter<String>(
+        context, android.R.layout.simple_list_item_1, items.toList(),
+    ) {
+        private val rows: List<String> = items.toList()
+
+        private val passThrough = object : android.widget.Filter() {
+            override fun performFiltering(constraint: CharSequence?): android.widget.Filter.FilterResults =
+                android.widget.Filter.FilterResults().apply { values = rows; count = rows.size }
+
+            override fun publishResults(constraint: CharSequence?, results: android.widget.Filter.FilterResults?) {
+                // Every row is already in the adapter; swapping here would only
+                // re-enter the filter.
+            }
+
+            override fun convertResultToString(resultValue: Any?): CharSequence =
+                resultValue?.toString().orEmpty()
+        }
+
+        override fun getFilter(): android.widget.Filter = passThrough
+    }
+
+    /**
+     * The DNS pages' lifted contrast ramp (3.4.51 polish).
+     *
+     * The shared palette's divider is a hairline tuned for the big dial
+     * screens; on a dense settings page it reads as "no border" and the boxes
+     * have no visible edge. Same derivation as the local ramp inside the DNS
+     * section builder, repeated here because this dropdown is class-level and
+     * cannot see those locals.
+     */
+    private val dnsPageStroke: Int get() = Sculpt.blend(DIVIDER, MUTED, 0.55f)
+    private val dnsPageMuted: Int get() = Sculpt.lighten(MUTED, 0.22f)
+
+    /**
+     * A tappable dropdown: caption outside, outline box, chevron that opens the
+     * menu. The value shown is the full label; [onPick] receives the index into
+     * [labels], resolved from the row the user actually tapped rather than from
+     * a filtered position.
+     */
+    private fun masterDnsDropdown(
+        labels: List<String>, selectedIndex: Int, onPick: (Int) -> Unit,
+    ): com.google.android.material.textfield.TextInputLayout {
+        val box = com.google.android.material.textfield.TextInputLayout(this).apply {
+            isHintEnabled = false
+            boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+            setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+            boxStrokeColor = dnsBoxStroke(dnsPageStroke)
+            endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_DROPDOWN_MENU
+            setEndIconTintList(android.content.res.ColorStateList.valueOf(dnsPageMuted))
+        }
+        val field = android.widget.AutoCompleteTextView(this).apply {
+            setAdapter(FullListAdapter(this@MainActivity, labels))
+            setText(labels.getOrElse(selectedIndex) { "" }, false)
+            inputType = InputType.TYPE_NULL
+            isCursorVisible = false
+            setTextColor(INK)
+            textSize = 14f
+            // Zero threshold: the popup opens even when the stored value is
+            // empty (no "1 - Random" yet), which the default of 2 blocked.
+            setThreshold(0)
+            setOnItemClickListener { parent, _, pos, _ ->
+                // Store the row the user sees. pos indexes the full list once
+                // the filter is neutralised, but resolving by value keeps the
+                // two in step even if the menu is ever reordered.
+                val picked = parent?.getItemAtPosition(pos)?.toString()
+                val index = picked?.let { labels.indexOf(it) } ?: -1
+                dismissDropDown()
+                if (index >= 0) {
+                    setText(labels[index], false)
+                    onPick(index)
+                }
+            }
+        }
+        box.addView(field)
+        // No custom toggle here. END_ICON_DROPDOWN_MENU installs its own touch
+        // listener on the field and its own icon click; both flip the one shared
+        // isEndIconChecked state and both close an open menu. A second custom
+        // toggle on top of that fought the delegate: one tap ran both, closed
+        // then re-opened the menu. Letting the delegate own it keeps the field
+        // tap and the chevron identical, and the chevron rotation comes with it.
+        return box
+    }
+
+    /**
+     * The values the editor would save right now, as one read model: every
+     * Advance field's current text or control value, and the Basic parallelism.
+     */
+    private fun masterDnsProfileValues(): Pair<Map<String, String>, String> {
+        // "mtuParallel" is the editor's field key for MTU_TEST_PARALLELISM_RESOLVERS.
+        val parallelism = masterDnsEditorFields["mtuParallel"]
+            ?.text?.toString()?.trim().orEmpty()
+        return masterDnsAdvanceValues.toMap() to parallelism
+    }
+
+    /**
+     * Initial picker state: what the stored config is on, derived from its own
+     * overrides. A new config has none, so it derives as FAST.
+     *
+     * 3.4.80: two corrections, both about the label agreeing with what will
+     * actually run. A config that never went through the editor has empty
+     * `advanced`, so its live parallelism is the base default (32) — falling back
+     * to FAST's 50 here labelled such a config Fast while it ran 32. And a config
+     * whose Fast switch is off never runs Fast, whatever its values say.
+     */
+    private fun masterDnsProfileState(
+        fields: List<MasterDnsTuning.Field>,
+        userOverrides: Map<String, String>,
+    ): MasterDnsProfiles.Kind {
+        if (!masterDnsFastValue) return MasterDnsProfiles.Kind.CUSTOM
+        // 3.4.81: the middle term used to read the parallelism key out of the
+        // field list, but MasterDnsTuning.parse() skips that key on purpose, so
+        // it could only ever answer the constant. One source for the default.
+        val liveParallelism = userOverrides[MasterDnsProfiles.PARALLELISM_KEY]
+            ?: MasterDnsTuning.DEFAULT_MTU_PARALLELISM.toString()
+        return MasterDnsProfiles.derive(
+            fields,
+            fields.associate { f -> f.key to (userOverrides[f.key] ?: f.defaultRaw) },
+            liveParallelism,
+        )
+    }
+
+    /**
+     * The profile picker row. It reuses the shared dropdown delegate, and it
+     * shows the derived profile; CUSTOM is listed but not selectable.
+     */
+    private fun masterDnsProfilePicker(
+        initial: MasterDnsProfiles.Kind,
+        onPick: (MasterDnsProfiles.Kind) -> Unit,
+    ): View {
+        // Custom is a state, not a choice: it is listed so a hand-edited config
+        // can say what it is, and picking it does nothing.
+        val labels = listOf(
+            Strings.t("Fast — high speed, high data usage"),
+            Strings.t("Balanced — normal data usage, moderate speed"),
+            Strings.t("Custom"),
+        )
+        val index = when (initial) {
+            MasterDnsProfiles.Kind.NORMAL -> 1
+            MasterDnsProfiles.Kind.CUSTOM -> 2
+            MasterDnsProfiles.Kind.FAST -> 0
+        }
+        val box = masterDnsDropdown(labels, index) { pos ->
+            when (pos) {
+                0 -> onPick(MasterDnsProfiles.Kind.FAST)
+                1 -> onPick(MasterDnsProfiles.Kind.NORMAL)
+                else -> Unit
+            }
+        }
+        masterDnsProfileDropdown = box
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(Strings.t("Setting profile"), 12f, MUTED, TypefaceStyle.REGULAR))
+            addView(box, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) })
+        }
+    }
+
+    /**
+     * Writes a profile into the editor's live state, then rebuilds the Advance
+     * rows from it. Only the profile's own keys change; the parallelism field is
+     * set through its EditText so the Basic tab shows it too.
+     */
+    private fun applyMasterDnsProfile(kind: MasterDnsProfiles.Kind, fields: List<MasterDnsTuning.Field>) {
+        if (kind == MasterDnsProfiles.Kind.CUSTOM) return
+        for (f in fields) {
+            masterDnsAdvanceValues[f.key] = MasterDnsProfiles.valueFor(kind, f)
+        }
+        val parallelism = if (kind == MasterDnsProfiles.Kind.NORMAL) MasterDnsProfiles.NORMAL_PARALLELISM
+        else MasterDnsProfiles.FAST_PARALLELISM
+        // The Basic tab owns this key, so it is set through its own field.
+        masterDnsEditorFields["mtuParallel"]?.setText(parallelism)
+        masterDnsAdvanceRebuild?.invoke()
+        refreshMasterDnsProfileLabel(fields)
+    }
+
+    /** Re-derives the label from the live values; called after every edit. */
+    private fun refreshMasterDnsProfileLabel(fields: List<MasterDnsTuning.Field>) {
+        val (values, parallelism) = masterDnsProfileValues()
+        // 3.4.80: Fast is a claim about what will run. With the Fast switch off
+        // nothing runs Fast, so the label must not say it even when every value
+        // still matches the base.
+        val kind = if (!masterDnsFastValue) MasterDnsProfiles.Kind.CUSTOM
+        else MasterDnsProfiles.derive(fields, values, parallelism)
+        val box = masterDnsProfileDropdown ?: return
+        val shown = when (kind) {
+            MasterDnsProfiles.Kind.FAST -> Strings.t("Fast — high speed, high data usage")
+            MasterDnsProfiles.Kind.NORMAL -> Strings.t("Balanced — normal data usage, moderate speed")
+            MasterDnsProfiles.Kind.CUSTOM -> Strings.t("Custom")
+        }
+        (box.editText as? android.widget.AutoCompleteTextView)?.setText(shown, false)
+    }
+
+    /**
+     * One Advance row: title + a control chosen by the key's kind. Booleans
+     * become a switch, the two enum keys a dropdown, the rest a number/text
+     * box. The change lands in [masterDnsAdvanceValues]; nothing is written to
+     * the TOML until Save, and invalid input is rejected there.
+     */
+    private fun masterDnsAdvanceRow(f: MasterDnsTuning.Field, shown: String): View {
+        // The row title is the key made readable, not the raw KEY_WITH_UNDERSCORES.
+        val title = f.key.replace('_', ' ')
+        val caption = label(title, 12f, MUTED, TypefaceStyle.REGULAR)
+        fun belowCaption() = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) }
+
+        return when (f.kind) {
+            // A settings row, built like every other one: the key above the
+            // box, the switch alone at the end of it (3.4.65).
+            MasterDnsTuning.Kind.BOOL -> {
+                masterDnsAdvanceValues[f.key] = shown
+                val sw = dnsSwitch(shown.equals("true", ignoreCase = true)).apply {
+                    setOnCheckedChangeListener { _, on ->
+                        masterDnsAdvanceValues[f.key] = if (on) "true" else "false"
+                        masterDnsProfileRefresh?.invoke()
+                    }
+                }
+                // 3.4.65: the same shape as every other row on either tab — the
+                // key as the caption OUTSIDE the box, the control inside the one
+                // bare outline box. This row used to carry the key at 14sp
+                // INSIDE the box with a setPadding(16, 0, 8, 0) of its own, so
+                // its text began at a different x than the numeric fields beside
+                // it and the 0.8-scaled toggle stopped short of the box's right
+                // edge. No padding override: the box's own geometry is what every
+                // other row uses, and the switch sits at the end of it.
+                val box = com.google.android.material.textfield.TextInputLayout(this).apply {
+                    isHintEnabled = false
+                    boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                    setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                    // 3.4.86: an Advance-tab switch row's box — black in Light.
+                    boxStrokeColor = dnsBoxStroke(DIVIDER)
+                }
+                // The switch alone: dnsSwitch() scales the whole view around its
+                // centre, so a label carried beside it inside the row is what
+                // dragged the toggle away from the end (measured in the export
+                // dialog, 3.4.56). The label is the caption above the box now.
+                box.addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                    addView(sw)
+                })
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(caption)
+                    addView(box, belowCaption())
+                }
+            }
+            MasterDnsTuning.Kind.BALANCING, MasterDnsTuning.Kind.COMPRESSION -> {
+                val options = if (f.kind == MasterDnsTuning.Kind.BALANCING)
+                    MasterDnsTuning.BALANCING_OPTIONS else MasterDnsTuning.COMPRESSION_OPTIONS
+                // "1 — Random" on screen, the bare number in the TOML.
+                val labels = options.map { "${it.first} - ${Strings.t(it.second)}" }
+                val current = shown.trim().toIntOrNull()?.let { n -> options.indexOfFirst { it.first == n } } ?: -1
+                masterDnsAdvanceValues[f.key] = shown.trim()
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(caption)
+                    addView(masterDnsDropdown(labels, current) { pos ->
+                        masterDnsAdvanceValues[f.key] = options[pos].first.toString()
+                        masterDnsProfileRefresh?.invoke()
+                    }, belowCaption())
+                }
+            }
+            else -> {
+                val value = MasterDnsTuning.display(f.kind, shown)
+                masterDnsAdvanceValues[f.key] = value
+                val type = if (f.kind == MasterDnsTuning.Kind.TEXT) InputType.TYPE_CLASS_TEXT
+                    else InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                // LOG_LEVEL is one of a fixed set the engine recognises, so it is a
+                // dropdown; the value shown carries no TOML quotes.
+                if (f.key == MasterDnsTuning.LOG_LEVEL_KEY) {
+                    val levels = MasterDnsTuning.LOG_LEVELS
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(caption)
+                        addView(masterDnsDropdown(levels, levels.indexOf(value)) { pos ->
+                            masterDnsAdvanceValues[f.key] = levels[pos]
+                            masterDnsProfileRefresh?.invoke()
+                        }, belowCaption())
+                    }
+                } else {
+                    val box = com.google.android.material.textfield.TextInputLayout(this).apply {
+                        isHintEnabled = false
+                        boxBackgroundMode = com.google.android.material.textfield.TextInputLayout.BOX_BACKGROUND_OUTLINE
+                        setBoxCornerRadii(dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat(), dp(8).toFloat())
+                        // 3.4.86: an Advance-tab number/text box — black in Light.
+                        boxStrokeColor = dnsBoxStroke(DIVIDER)
+                    }
+                    val edit = com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                        setText(value)
+                        setSingleLine(true)
+                        this.inputType = type
+                        setTextColor(INK)
+                        textSize = 14f
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                                masterDnsAdvanceValues[f.key] = s?.toString().orEmpty()
+                                masterDnsProfileRefresh?.invoke()
+                            }
+                            override fun afterTextChanged(s: android.text.Editable?) {}
+                        })
+                    }
+                    box.addView(edit)
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(caption)
+                        addView(box, belowCaption())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun closeMasterDnsEditor() {
+        masterDnsEditorPage?.let { animatePageClose(it) { masterDnsEditorPage = null } }
+    }
+
+    /**
+     * The add menu, anchored to the "+" button: a small dropdown, not a dialog.
+     * The three entries are the manual editor, a pasted share link, and a
+     * resolvers TXT import (which fills the editor's list; identity fields
+     * still need the editor).
+     *
+     * The dialog this replaces kept itself on screen — the AlertDialog handle
+     * was dropped and nothing ever dismissed it, so every row ran its action
+     * and left the panel up over the page. A ListPopupWindow closes before the
+     * action runs, and closes on an outside tap or Back on its own.
+     */
+    private var masterDnsAddPopup: android.widget.ListPopupWindow? = null
+    private var masterDnsAddAnchor: View? = null
+    private var masterDnsAddLabels: List<String> = emptyList()
+    private var masterDnsAddActions: List<() -> Unit> = emptyList()
+
+    private fun showMasterDnsAddSheet(anchor: View) {
+        masterDnsAddActions = listOf(
+            { editMasterDnsConfig(null) },
+            { pasteMasterDnsLink() },
+            { importMasterDnsConfigsFromInternet() },
+        )
+        val labels = listOf(
+            Strings.t("Add manually"),
+            Strings.t("Paste a share link"),
+            Strings.t("Import Configs From Internet"),
+        )
+        // Built once, reused after that. The first tap paid for the adapter, the
+        // first row inflation, the popup window and its measure/layout; every
+        // later tap only re-anchors and shows. Rebuilt only when the label set
+        // changes (the app can switch fa/zh/ru at runtime), never per tap.
+        if (masterDnsAddPopup == null || labels != masterDnsAddLabels) {
+            masterDnsAddLabels = labels
+            masterDnsAddPopup = buildMasterDnsAddPopup(labels)
+        }
+        val popup = masterDnsAddPopup ?: return
+        masterDnsAddAnchor = anchor
+        popup.setAnchorView(anchor)
+        popup.show()
+    }
+
+    private fun buildMasterDnsAddPopup(labels: List<String>): android.widget.ListPopupWindow {
+        val adapter = object : android.widget.ArrayAdapter<String>(
+            this, android.R.layout.simple_list_item_1, labels,
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                val row = convertView as? TextView
+                    ?: layoutInflater.inflate(android.R.layout.simple_list_item_1, parent, false) as TextView
+                // 48dp rows, the reference menu's item height.
+                row.height = dp(48)
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(dp(16), 0, dp(16), 0)
+                row.setTextColor(palette.ink)
+                row.textSize = 14f
+                row.text = labels.getOrNull(position).orEmpty()
+                return row
+            }
+        }
+        val popup = android.widget.ListPopupWindow(this).apply {
+            setAdapter(adapter)
+            setModal(true)
+            setWidth(dp(248))
+            setHeight(android.widget.ListPopupWindow.WRAP_CONTENT)
+            setBackgroundDrawable(
+                roundedBackground(palette.surface, 8, Sculpt.withAlpha(palette.divider, 0.9f)))
+        }
+        popup.setOnItemClickListener { _, _, position, _ ->
+            // Close first, then act: the menu must never outlive the pick.
+            popup.dismiss()
+            val action = masterDnsAddActions.getOrNull(position)
+            masterDnsAddAnchor?.post { action?.invoke() }
+        }
+        return popup
+    }
+
+    /** Reads a share link — or several, inside a text — from the clipboard. */
+    private fun pasteMasterDnsLink() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) {
+            toastShort(Strings.t("Clipboard is empty"))
+            return
+        }
+        importMasterDnsLinks(text, openPage = false)
+    }
+
+    /**
+     * 3.4.47: the one import path for the clipboard and for a tapped link.
+     *
+     * Every valid link adds its own config AND its key; a link that carries no
+     * key is refused instead of leaving a config that cannot connect. Nothing
+     * connects by itself — a deep link only opens the DNS page, so the user
+     * still presses the button.
+     */
+    private fun importMasterDnsLinks(text: String, openPage: Boolean) {
+        // 3.4.51: a password bundle is unreadable until the password is typed,
+        // so the prompt comes FIRST and the import runs from its callback.
+        if (SlipNetCrypto.isBundle(text)) {
+            askPasswordDialog(
+                Strings.t("Import bundle"),
+                Strings.t("Enter the bundle password"),
+            ) { typed ->
+                finishMasterDnsImport(
+                    MasterDnsConfigs.importShareLinks(this, text) { attempt ->
+                        // One prompt, one try: a wrong password is reported, not
+                        // re-asked behind the user's back.
+                        if (attempt == 0) typed else null
+                    },
+                    openPage,
+                )
+            }
+            return
+        }
+        finishMasterDnsImport(MasterDnsConfigs.importShareLinks(this, text), openPage)
+    }
+
+    private fun finishMasterDnsImport(result: MasterDnsConfigs.ImportResult, openPage: Boolean) {
+        // 3.4.51: an expired or foreign-bound profile is refused, and the reason
+        // is what the user sees — a bare "invalid link" would hide the lock.
+        result.refusal?.let { reason ->
+            if (result.added == 0) {
+                toastShort(reason)
+                return
+            }
+            toastShort(reason)
+        }
+        if (!result.found) {
+            toastShort(Strings.t("No share link found"))
+            return
+        }
+        if (result.added > 0) {
+            rebuildMasterDnsCards()
+            if (openPage) showHomeTab(dns = true)
+        }
+        when {
+            result.added > 0 && result.failed > 0 ->
+                toastShort(Strings.tf("%d configs added, %d links were invalid", result.added, result.failed))
+            result.added > 1 -> toastShort(Strings.tf("%d configs added", result.added))
+            result.added == 1 -> toastShort(Strings.t("Config added"))
+            else -> toastShort(Strings.t("Invalid share link"))
+        }
+    }
+
+    /** A tapped masterdns:// / stormdns:// / cottendns:// link. */
+    private fun handleShareLinkIntent(intent: Intent?) {
+        val shared = intent?.data?.toString()?.trim().orEmpty()
+        if (shared.isEmpty()) return
+        importMasterDnsLinks(shared, openPage = true)
+    }
+
+    /** SAF picker for a resolver-list TXT; fills a new config's resolvers. */
+    private fun importMasterDnsResolvers() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+        }
+        startActivityForResult(intent, MASTERDNS_IMPORT_REQUEST)
+    }
+
+    /** Completes the TXT import: resolvers from the file into the editor. */
+    private fun readMasterDnsResolvers(uri: android.net.Uri) {
+        val text = try {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return
+        } catch (_: Exception) {
+            toastShort(Strings.t("Could not read the file")); return
+        }
+        // Keep lines that look like resolvers (IP, CIDR, v6) and the file's own
+        // comment headers; drop blank noise.
+        val cleaned = text.lines().map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+        if (cleaned.isEmpty()) {
+            toastShort(Strings.t("No resolvers found in the file")); return
+        }
+        editMasterDnsConfig(null, prefillResolvers = cleaned)
+    }
+
+    /** SAF picker for an SSH private key; the PEM lands in the editor's field. */
+    private fun importMasterDnsPrivateKey() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // PEM files carry no reliable MIME type, so the picker shows all.
+            type = "*/*"
+        }
+        startActivityForResult(intent, MASTERDNS_KEY_IMPORT_REQUEST)
+    }
+
+    /**
+     * Fills the Private key (PEM) field from the picked file, like SlipNet's
+     * "Import Key File". A file that cannot be read, or holds nothing, leaves
+     * the previous value untouched and reports it.
+     */
+    private fun readMasterDnsPrivateKey(uri: android.net.Uri) {
+        val target = masterDnsKeyImportTarget ?: return
+        val text = try {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        } catch (_: Exception) {
+            null
+        }
+        if (text.isNullOrBlank()) {
+            toastShort(Strings.t("Could not read the file")); return
+        }
+        target.setText(text)
+        masterDnsSlipnet = masterDnsSlipnet.copy(sshPrivateKey = text)
+    }
+
+    /**
+     * Validates and stores the editor's state from BOTH tabs.
+     *
+     * The order matters: every check runs before anything is written, so a
+     * rejected save never leaves a half-updated config behind. Inputs the
+     * engine would choke on are refused here rather than at spawn time, where
+     * the failure would only show up as a dead tunnel.
+     */
+    private fun saveMasterDnsConfig(existing: MasterDnsConfigs.Config?) {
+        val remark = masterDnsEditorFields["remark"]?.text?.toString()?.trim().orEmpty()
+        val domain = masterDnsEditorFields["domain"]?.text?.toString()?.trim().orEmpty()
+        val key = masterDnsEditorFields["key"]?.text?.toString()?.trim().orEmpty()
+        // The box is the whole answer only when the source is Custom; a
+        // built-in list is read from assets by the engine at connect time.
+        // A locked page always paints the record's own list, so an edit there
+        // is an explicit list: promote the source before it is read below.
+        val lockedBox = masterDnsEditorFields["resolvers"]?.text?.toString()?.trim().orEmpty()
+        if (existing?.isLocked == true && lockedBox.isNotBlank() && lockedBox != existing.resolvers) {
+            masterDnsResolverSource = MasterDnsResolvers.SOURCE_CUSTOM
+        }
+        val source = masterDnsResolverSource
+        val customResolvers = source == MasterDnsResolvers.SOURCE_CUSTOM
+        val boxResolvers = lockedBox
+        val mtuText = masterDnsEditorFields["mtuParallel"]?.text?.toString()?.trim().orEmpty()
+
+        if (remark.isEmpty()) { toastShort(Strings.t("Name is required")); return }
+        if (domain.isEmpty()) { toastShort(Strings.t("Domain is required")); return }
+        if (domain.any { it.isWhitespace() || it == '"' || it == '\\' } || domain.contains('/')) {
+            toastShort(Strings.t("Domain must not contain spaces, quotes or backslashes")); return
+        }
+        // 3.4.51: a SlipNet profile has no SecureStore key and no encryption
+        // method — its engines fix their own crypto.
+        val slipnetEngine = MasterDnsConfigs.isSlipNet(masterDnsEngineValue)
+        if (!slipnetEngine && key.isEmpty()) { toastShort(Strings.t("Key is required")); return }
+        if (!slipnetEngine && masterDnsMethodValue !in 0..5) {
+            toastShort(Strings.t("Method must be 0 to 5")); return
+        }
+        // D1: under DoH the engine answers from dohUrl and never reads the
+        // resolver list, so an empty box is not an error there.
+        // D8: Soar with discovery on finds its own candidates, which is exactly
+        // what SlipNetEngine's own check allows (empty list AND discovery off
+        // is the only refused case).
+        val slipDoh = slipnetEngine && !MasterDnsConfigs.isSoar(masterDnsEngineValue) &&
+            masterDnsSlipnet.dnsTransport == SlipNetSettings.TRANSPORT_DOH
+        val slipDiscovery = slipnetEngine && MasterDnsConfigs.isSoar(masterDnsEngineValue) &&
+            masterDnsSlipnet.soarDiscovery
+        if (customResolvers && !slipDoh && !slipDiscovery &&
+            boxResolvers.lineSequence().none { it.trim().isNotEmpty() && !it.trim().startsWith("#") }
+        ) {
+            toastShort(Strings.t("Enter at least one resolver")); return
+        }
+
+        val parallelism = mtuText.toIntOrNull()
+        if (parallelism == null || parallelism !in 1..10000) {
+            toastShort(Strings.t("MTU_TEST_PARALLELISM must be between 1 and 10000")); return
+        }
+
+        // Advance: every non-empty value must render, or nothing is saved.
+        // Parsed once per activity (masterDnsTuningFields), not re-read here.
+        val fields = masterDnsTuningFields
+        MasterDnsTuning.firstInvalid(fields, masterDnsAdvanceValues)?.let { bad ->
+            toastShort(Strings.tf("Invalid value for %s", bad.key))
+            return
+        }
+        val advanced = MasterDnsTuning.render(fields, masterDnsAdvanceValues, parallelism)
+
+        // CottenDNS (3.4.46): the engine's own bounds, checked by name before
+        // anything is written. The Storm path above is untouched.
+        val cotten = masterDnsCotten.normalized()
+        if (masterDnsEngineValue == MasterDnsConfigs.ENGINE_COTTEN) {
+            if (cotten.hasUnsupportedMaxRateBudget) {
+                toastShort(Strings.t("CottenMax can not run with a hard query rate limit. Set the rate limit to Off or use Legacy.")); return
+            }
+            for ((key, range) in cottenNumberRanges) {
+                val edit = masterDnsCottenNumberFields[key] ?: continue
+                val n = edit.text?.toString()?.trim()?.toIntOrNull()
+                if (n == null || n !in range) {
+                    toastShort(Strings.tf("Enter a number between %s and %s for %s", range.first, range.last, key))
+                    return
+                }
+            }
+        }
+
+        val slipnet = masterDnsSlipnet.normalized()
+        if (slipnetEngine) {
+            if (!SlipNetSettings.isValidPublicKey(masterDnsEngineValue, slipnet.publicKey)) {
+                toastShort(if (MasterDnsConfigs.isSoar(masterDnsEngineValue)) {
+                    Strings.t("Enter Soar's Ed25519 public key (base64 or hex)")
+                } else {
+                    Strings.t("Enter the server's 64-character hex public key")
+                })
+                return
+            }
+            if (MasterDnsConfigs.isSshMode(masterDnsEngineValue) && slipnet.sshUsername.isBlank()) {
+                toastShort(Strings.t("SSH username is required")); return
+            }
+            if (MasterDnsConfigs.isSoar(masterDnsEngineValue) &&
+                slipnet.soarDiscovery && slipnet.soarDiscoveryList == SlipNetSettings.LIST_CUSTOM
+            ) {
+                val bad = SlipNetSettings.resolverTokens(slipnet.soarDiscoveryCustom)
+                    .firstOrNull { !SlipNetSettings.isIpLiteral(it) }
+                if (bad != null) {
+                    toastShort(Strings.tf("\"%s\" is not an IP address", bad)); return
+                }
+            }
+        }
+
+        val config = MasterDnsConfigs.Config(
+            id = existing?.id ?: java.util.UUID.randomUUID().toString(),
+            remark = remark,
+            domain = domain,
+            method = masterDnsMethodValue,
+            // 3.4.51: an untouched hidden list survives the save. Without this,
+            // editing the name of such a profile would wipe the only resolver
+            // list the engine has.
+            resolvers = when {
+                // Unchanged box keeps whatever the record already stored — a
+                // built-in source must never wipe a list the record carried.
+                existing != null && boxResolvers == existing.resolvers -> existing.resolvers
+                existing?.resolversHidden == true && boxResolvers.isBlank() -> existing.resolvers
+                customResolvers -> boxResolvers
+                else -> ""
+            },
+            advanced = MasterDnsEngine.filterReserved(advanced),
+            fastMode = masterDnsFastValue,
+            healthyResolvers = masterDnsHealthyResolvers,
+            resolverSource = source,
+            engine = masterDnsEngineValue,
+            cotten = cotten,
+            slipnet = slipnet,
+            // 3.4.51: the editor never invents a lock and never clears one —
+            // only unlockSlipNetProfile clears these. An explicit new resolver
+            // list lifts the "hidden" flag, because the user just typed them.
+            isLocked = existing?.isLocked ?: false,
+            lockPasswordHash = existing?.lockPasswordHash.orEmpty(),
+            expirationDate = existing?.expirationDate ?: 0L,
+            allowSharing = existing?.allowSharing ?: false,
+            boundDeviceId = existing?.boundDeviceId.orEmpty(),
+            resolversHidden = existing?.resolversHidden == true && boxResolvers.isBlank(),
+        )
+        MasterDnsConfigs.upsert(this, config)
+        // SlipNet profiles never touch SecureStore; skip the write entirely so a
+        // stale MasterDNS key can't linger under a reused id.
+        if (!slipnetEngine && key.isNotEmpty()) MasterDnsConfigs.putKey(this, config.id, key)
+        // A new config is NOT selected. Selection is an explicit tap on its card;
+        // auto-selecting on save painted the card as chosen before the user had
+        // touched it.
+        closeMasterDnsEditor()
+        rebuildMasterDnsCards()
+        toastShort(Strings.t("Saved"))
+    }
+
     /** Status LED colour + glow for the header chip. */
     private fun renderStatusLed() {
         val (fill, glow) = when (visualState) {
@@ -1503,6 +6783,9 @@ class MainActivity : Activity() {
             999,
             accent = if (glow) Sculpt.lighten(fill, 0.4f) else null,
         )
+        // The DNS page's bottom bar shares this state; one repaint hook keeps
+        // both faces honest with no second status pipeline.
+        renderMasterDnsBar()
     }
 
     /**
@@ -1652,9 +6935,9 @@ class MainActivity : Activity() {
 
         val tiles = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(tileDown, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(9) })
-            addView(tileUp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(0); rightMargin = dp(9) })
-            addView(tileSpeed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(0) })
+            addView(tileDown, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(9) })
+            addView(tileUp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(0); marginEnd = dp(9) })
+            addView(tileSpeed, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(0) })
         }
         addView(tiles, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1696,6 +6979,24 @@ class MainActivity : Activity() {
             dp(56),
         ).apply { topMargin = dp(10) })
 
+        // Gool over masque, the fourth occupant of the same slot: WoW's own
+        // carrier choice — wireguard registered through the masque tunnel for a
+        // foreign exit, or classic wireguard-in-wireguard. [renderChainCard]
+        // keeps exactly one of the four cards visible, so the screen keeps its
+        // height here too.
+        addView(goolCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(56),
+        ).apply { topMargin = dp(10) })
+
+        // WireGuard over masque, the fifth occupant of the same slot (3.2.45):
+        // WireGuard's own carrier choice. [renderChainCard] keeps exactly one
+        // of the five cards visible, so the screen keeps its height here too.
+        addView(wgOverMasqueCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(56),
+        ).apply { topMargin = dp(10) })
+
         // The LOG / SPLIT / SCAN MODE action bar used to sit here. Its three
         // destinations are now rows in Settings, next to the other things that
         // configure a session, and the space it occupied is what the transport
@@ -1726,7 +7027,14 @@ class MainActivity : Activity() {
         // Any retry armed by a previous failure belongs to that attempt; this call
         // supersedes it.
         ipRetryHandler.removeCallbacks(ipRetryRunnable)
-        if (resetRetry) ipRetryAttempt = 0
+        if (resetRetry) {
+            ipRetryAttempt = 0
+            // The country counter is per-attempt too. It used to be cleared only
+            // on success, so once any session had burned all four retries every
+            // later failed lookup got zero retries for the rest of the app's
+            // life — the budget never came back.
+            countryRetryAttempt = 0
+        }
         // A tunnel raised from the Quick Settings tile measured its exit before
         // this activity existed, and that broadcast is long gone — the receiver
         // only lives between onStart and onStop. The service kept the answer, so
@@ -1740,11 +7048,8 @@ class MainActivity : Activity() {
         // request from this process could add is more accurate.
         if (coreExitIp.isNotBlank()) {
             ipRequest++
-            exitNodeCard.render(
-                coreExitIp,
-                coreExitCountry.takeIf { it.isNotBlank() },
-                isTunnelActive(),
-            )
+            renderExitCard(coreExitIp, coreExitCountry, isTunnelActive())
+            renderMasterDnsBar()
             // A tap on the card with the country still missing should retry it.
             if (coreExitCountry.isBlank()) resolveExitCountry(coreExitIp)
             return
@@ -1813,7 +7118,22 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 ipRetryAttempt = 0
-                exitNodeCard.render(ip, country.takeIf { it.isNotBlank() }, isTunnelActive())
+                // The HTTP path learns the country too. Store it, so MAIN and
+                // the DNS bar read one shared value. Before this, a country that
+                // only arrived here was shown on MAIN and never kept, which left
+                // the DNS line hidden for the whole session.
+                if (IpFormatter.isRealCountry(country)) coreExitCountry = country
+                // And the address itself. This is the ONLY exit measurement
+                // MasterDNS ever gets: its engine runs on Hev and the Go child,
+                // never on NativeCore, so the exit_ip event never arrives and
+                // lastMeasuredExitIp() stays empty for the whole session. Without
+                // this line the DNS bar had a country and no address, which is
+                // "unavailable" and therefore hidden — MAIN showed 🇸🇪 13.53.108.72
+                // while the DNS line stayed GONE forever. Gated on isTunnelActive()
+                // so a disconnected cycle cannot leave the carrier's address here.
+                if (isTunnelActive() && ip != "IP unavailable") coreExitIp = ip
+                renderExitCard(ip, coreExitCountry.takeIf { it.isNotBlank() } ?: country, isTunnelActive())
+                renderMasterDnsBar()
                 if (isTunnelActive() && ip != "IP unavailable") {
                     updateNotificationHealth(ip = ip)
                     // Tor is the case that needs this: Cloudflare reports loc=T1
@@ -1823,7 +7143,7 @@ class MainActivity : Activity() {
                     // about the address itself returns the real country (verified
                     // on live exits: 171.25.193.25 SE, 80.67.167.81 FR,
                     // 89.58.26.216 DE, 109.70.100.4 AT).
-                    if (country.isBlank()) resolveExitCountry(ip)
+                    if (coreExitCountry.isBlank()) resolveExitCountry(ip)
                 }
                 exitNodeCard.alpha = 0.45f
                 exitNodeCard.animate().alpha(1f).setDuration(240)
@@ -1947,11 +7267,32 @@ class MainActivity : Activity() {
     private fun clearCoreExitIp() {
         coreExitIp = ""
         coreExitCountry = ""
+        coreExitCity = ""; coreExitIsp = ""; coreExitAsn = ""
+        exitDetailIp = ""
         countryRequest++
     }
 
     /**
-     * Resolves which country [ip] is in, and repaints the card when it lands.
+     * Repaints the exit card for [ip]/[country], attaching the city/ISP/ASN the
+     * geo lookup resolved — but only when those details belong to this exact
+     * address. A detail line that rode over from a previous exit is the kind of
+     * lie this card is built to avoid, so a mismatched [exitDetailIp] renders the
+     * bare country/flag line as before.
+     */
+    private fun renderExitCard(ip: String, country: String, tunnelled: Boolean) {
+        val fresh = ip.isNotBlank() && exitDetailIp == ip
+        exitNodeCard.render(
+            address = ip,
+            countryCode = country.takeIf { it.isNotBlank() },
+            tunnelled = tunnelled,
+            city = if (fresh) coreExitCity.takeIf { it.isNotBlank() } else null,
+            isp = if (fresh) coreExitIsp.takeIf { it.isNotBlank() } else null,
+            asn = if (fresh) coreExitAsn.takeIf { it.isNotBlank() } else null,
+        )
+    }
+
+    /**
+     * Resolves the country (and the card's city/ISP/ASN detail) for [ip].
      *
      * Why this is a separate HTTP call rather than part of the core's in-tunnel
      * measurement: the core can only ask DNS, and DNS exposes the RIR
@@ -1965,6 +7306,32 @@ class MainActivity : Activity() {
      * endpoints are Cloudflare-fronted, so they are reachable from Iran, and both
      * were verified returning IR for the two addresses above.
      */
+    private var countryRetryAttempt = 0
+    private val COUNTRY_RETRIES = 4
+    private val COUNTRY_RETRY_DELAY_MS = 3_000L
+    private val countryRetryRunnable = Runnable {
+        // Retry the address that is still up. A lost lookup is only retried
+        // while the tunnel is up and the address is known; otherwise nothing.
+        if (coreExitCountry.isBlank() && coreExitIp.isNotBlank() && isTunnelActive()) {
+            resolveExitCountry(coreExitIp)
+        }
+    }
+
+    /**
+     * Arms one bounded country retry, or does nothing once the budget is gone.
+     *
+     * Two callers need the same three lines: a lookup that came back empty, and
+     * a lookup that was cancelled before it could answer. The second one is the
+     * quiet failure — on the DNS page the tunnel can be up with no lookup in
+     * flight and nothing armed, so the line stayed hidden with no retry coming.
+     */
+    private fun armCountryRetry() {
+        if (countryRetryAttempt >= COUNTRY_RETRIES) return
+        countryRetryAttempt++
+        ipRetryHandler.removeCallbacks(countryRetryRunnable)
+        ipRetryHandler.postDelayed(countryRetryRunnable, COUNTRY_RETRY_DELAY_MS)
+    }
+
     private fun resolveExitCountry(ip: String) {
         if (ip.isBlank() || !exitLookupAllowed) return
         val request = ++countryRequest
@@ -1974,15 +7341,42 @@ class MainActivity : Activity() {
         // coreExitIp blank, so it needs its own record of what was asked.
         countryLookupIp = ip
         Thread {
-            val country = runCatching { fetchCountryFor(ip) { exitLookupAllowed && request == countryRequest } }.getOrNull()
+            val info = runCatching {
+                if (!(exitLookupAllowed && request == countryRequest)) null
+                else ExitGeo.infoOf(ip)
+            }.getOrNull()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (!exitLookupAllowed) return@runOnUiThread
+                if (!exitLookupAllowed) {
+                    // Cancelled before it answered — the connect or disconnect
+                    // that cancelled it does not always ask again, and on the
+                    // DNS page the tunnel can be up with nothing in flight and
+                    // nothing armed, so the line stayed hidden for good. Only
+                    // when no newer lookup replaced this one: if one did, it
+                    // owns the answer and will retry on its own failure.
+                    if (request == countryRequest && countryLookupIp == ip) armCountryRetry()
+                    return@runOnUiThread
+                }
                 // A newer measurement (or a disconnect) superseded this lookup.
+                // A lookup that another path already answered is not a reason
+                // to retry, so this is checked first.
                 if (request != countryRequest || countryLookupIp != ip) return@runOnUiThread
-                if (country.isNullOrBlank()) return@runOnUiThread
+                val country = info?.country?.takeIf { IpFormatter.isRealCountry(it) }
+                if (info == null || country.isNullOrBlank()) {
+                    // A failed lookup used to be dropped without a word and the
+                    // line stayed hidden for good. Retry a few times, spaced out.
+                    armCountryRetry()
+                    return@runOnUiThread
+                }
+                countryRetryAttempt = 0
+                // Bind the optional details and country to the address they describe.
+                exitDetailIp = ip
+                info.city?.let { coreExitCity = it }
+                info.isp?.let { coreExitIsp = it }
+                info.asn?.let { coreExitAsn = it }
                 coreExitCountry = country
-                exitNodeCard.render(ip, country, isTunnelActive())
+                renderExitCard(ip, country, isTunnelActive())
+                renderMasterDnsBar()
                 // The notification names the exit country too. Psiphon reports
                 // its own through onConnectedServerRegion and wins; this is the
                 // fallback for transports that cannot self-report.
@@ -1991,35 +7385,50 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    /** Two-letter country code for [ip], or null when no endpoint answers. */
-    private fun fetchCountryFor(ip: String, allowed: () -> Boolean): String? {
-        for (template in COUNTRY_LOOKUP_URLS) {
-            if (!allowed()) return null
-            try {
-                val connection = (URL(template.format(ip)).openConnection() as HttpURLConnection)
-                    .apply {
-                        connectTimeout = IP_TIMEOUT_MS
-                        readTimeout = IP_TIMEOUT_MS
-                        requestMethod = "GET"
-                    }
-                try {
-                    if (connection.responseCode !in 200..299) continue
-                    val body = connection.inputStream.bufferedReader().use { it.readText() }
-                    COUNTRY_CODE_JSON.find(body)?.groupValues?.get(1)?.let { return it.uppercase() }
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (_: Throwable) {
-                // Try the next endpoint.
-            }
-        }
-        return null
-    }
-
     // The four main-screen selector rows (MODE / LOG / PERF / SCAN) are gone.
     // MODE became the sliding TransportRail, LOG and SCAN became sculpted entries
     // in the ActionBar, and PERF moved into Settings — it is a once-a-year knob
     // that was occupying a quarter of the home screen.
+
+    /** 3.4.48: the line a reader's eye is on, and where it sits in the viewport. */
+    private data class LogLineAnchor(val text: String, val offset: Int, val ordinal: Int)
+
+    /**
+     * 3.4.48: the line at the top of a log viewport.
+     *
+     * [offset] is how far above the viewport's top edge that line starts, so a
+     * half-scrolled line stays half-scrolled. [ordinal] counts earlier lines with
+     * the same text: a log repeats itself ("connecting", "retry"), and matching
+     * the first identical line would jump to the wrong place.
+     */
+    private fun topVisibleLogLine(view: TextView, scrollY: Int): LogLineAnchor? {
+        val layout = view.layout ?: return null
+        if (layout.lineCount == 0) return null
+        val body = view.text ?: return null
+        val line = layout.getLineForVertical(scrollY)
+        fun lineText(index: Int): String =
+            body.subSequence(layout.getLineStart(index), layout.getLineEnd(index)).toString().trimEnd('\n')
+        val text = lineText(line)
+        if (text.isBlank()) return null
+        var ordinal = 0
+        for (above in 0 until line) if (lineText(above) == text) ordinal++
+        return LogLineAnchor(text, scrollY - layout.getLineTop(line), ordinal)
+    }
+
+    /** 3.4.48: which line [anchor] names in the view's current text, or -1. */
+    private fun lineOf(view: TextView, anchor: LogLineAnchor): Int {
+        val layout = view.layout ?: return -1
+        val body = view.text ?: return -1
+        var seen = 0
+        for (line in 0 until layout.lineCount) {
+            val text = body.subSequence(layout.getLineStart(line), layout.getLineEnd(line))
+                .toString().trimEnd('\n')
+            if (text != anchor.text) continue
+            if (seen == anchor.ordinal) return line
+            seen++
+        }
+        return -1
+    }
 
     private fun openLogsScreen() {
         showingLogs = true
@@ -2053,7 +7462,7 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t("Tunnel and VPN events"), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-8); bottomMargin = dp(16) })
+        ).apply { marginStart = dp(48); topMargin = dp(-8); bottomMargin = dp(16) })
         // The five ERROR/WARN/INFO/DEBUG/TRACE chips that used to sit here are
         // gone. They wrote `log_level` to preferences, and CoreConfig does read
         // that key — but only when a config is BUILT, i.e. at the next connect.
@@ -2089,7 +7498,7 @@ class MainActivity : Activity() {
             }
             tabViews[tab] = tabView
             logTabs.addView(tabView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(4)
+                marginEnd = dp(4)
             })
         }
         tabViews.forEach { (tab, view) ->
@@ -2190,10 +7599,10 @@ class MainActivity : Activity() {
         }
         paintChip(wrapChip, true)
         toolRow.addView(pauseChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = dp(4)
+            marginEnd = dp(4)
         })
         toolRow.addView(wrapChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = dp(4)
+            marginEnd = dp(4)
         })
         toolRow.addView(clearChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         content.addView(toolRow, LinearLayout.LayoutParams(
@@ -2209,8 +7618,8 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ).apply {
-            leftMargin = dp(24)
-            rightMargin = dp(24)
+            marginStart = dp(24)
+            marginEnd = dp(24)
             topMargin = dp(16)
             bottomMargin = dp(16)
         })
@@ -2231,18 +7640,45 @@ class MainActivity : Activity() {
                     val updatedLogs = connectionLogText(selectedLogTab)
                     if (updatedLogs != renderedLogs) {
                         val keepAtBottom = followLatest || renderedLogs == null
+                        // 3.4.48: a raw Y does not survive a refresh. setText()
+                        // drops the scroll position before the new text is laid
+                        // out, so the restore below ran against the OLD layout —
+                        // and the ring buffer throws its oldest lines away, so the
+                        // same Y would land on a different line even when it did
+                        // work. Anchor the LINE the reader is on instead.
                         val keepScrollY = scroll.scrollY
+                        val anchor = if (keepAtBottom) null else topVisibleLogLine(events, keepScrollY)
                         events.text = colorizeLogText(updatedLogs)
                         renderedLogs = updatedLogs
-                        scroll.post {
-                            if (keepAtBottom) {
-                                scroll.scrollTo(0, ((scroll.getChildAt(0)?.height ?: 0) - scroll.height).coerceAtLeast(0))
-                            } else {
-                                // Refreshing the TextView must not throw a reader to
-                                // the top or bottom. Keep the exact viewport.
-                                scroll.scrollTo(0, keepScrollY.coerceAtLeast(0))
+                        // Layout.text is the sequence the current layout was built
+                        // from, so its identity is the honest "the new text has
+                        // been laid out" test. Retrying on the next frame is not a
+                        // delay: it is the same frame the layout lands in.
+                        var attempts = 0
+                        fun restoreLogScroll() {
+                            val laid = events.layout
+                            // Identity first: it is what TextView normally gives
+                            // back. A copy (precomputed or wrapped text) still
+                            // has the right content, so compare once before
+                            // spending another frame.
+                            val painted = laid != null && (laid.text === events.text ||
+                                laid.text.toString() == events.text.toString())
+                            if (laid == null || !painted) {
+                                if (attempts++ < 4) events.post { restoreLogScroll() }
+                                return
                             }
+                            if (keepAtBottom) {
+                                val height = scroll.getChildAt(0)?.height ?: 0
+                                scroll.scrollTo(0, (height - scroll.height).coerceAtLeast(0))
+                                return
+                            }
+                            // Looked up in the NEW text, so the lines the buffer
+                            // dropped shift the anchor up by themselves.
+                            val line = anchor?.let { lineOf(events, it) } ?: -1
+                            val y = if (line >= 0) laid.getLineTop(line) - (anchor?.offset ?: 0) else keepScrollY
+                            scroll.scrollTo(0, y.coerceAtLeast(0))
                         }
+                        scroll.post { restoreLogScroll() }
                     }
                 }
                 if (showingLogs) refreshHandler.postDelayed(this, LOG_REFRESH_MS)
@@ -2471,7 +7907,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(6) }
+            ).apply { marginStart = dp(6) }
         }
 
     private fun appVersionOrNull(): String? =
@@ -2505,7 +7941,7 @@ class MainActivity : Activity() {
             append("MSN-GUARD ")
             append(appVersionOrNull() ?: "?")
             append(" · ")
-            append(selectedProtocol.label)
+            append(transportLabel())
             if (chainRunning()) append(" over WARP")
             append('\n')
             append(app.trimEnd())
@@ -2780,7 +8216,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         buttons.addView(createSettingsButton(Strings.t("Cancel")) { dialog.dismiss() }, LinearLayout.LayoutParams(0, dp(52), 1f))
         buttons.addView(createSettingsButton(
@@ -2793,7 +8229,7 @@ class MainActivity : Activity() {
             dialog.dismiss()
             toastShort(Strings.t("Settings reset to defaults"))
             recreate()
-        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
         sheet.addView(buttons, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
         ).apply { topMargin = dp(16) })
@@ -2834,7 +8270,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         buttons.addView(createSettingsButton(Strings.t("Cancel")) { dialog.dismiss() }, LinearLayout.LayoutParams(0, dp(52), 1f))
         buttons.addView(createSettingsButton(
@@ -2849,7 +8285,7 @@ class MainActivity : Activity() {
                 .setAction(MsnGuardVpnService.ACTION_RESET_IDENTITIES))
             showDisconnected(Strings.t("Identity reset"))
             dialog.dismiss()
-        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
         sheet.addView(buttons, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
         ).apply { topMargin = dp(16) })
@@ -2900,7 +8336,7 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t("Choose Aether's endpoint-discovery budget and address families"), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(4); bottomMargin = dp(24) })
+        ).apply { marginStart = dp(4); bottomMargin = dp(24) })
         val options = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val discoveryOptions = mutableMapOf<EndpointDiscovery, SelectionOption>()
         val transportOptions = mutableMapOf<MasqueTransport, SelectionOption>()
@@ -2982,7 +8418,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             dp(48),
             Gravity.TOP,
-        ).apply { leftMargin = dp(24); rightMargin = dp(24); topMargin = dp(8) })
+        ).apply { marginStart = dp(24); marginEnd = dp(24); topMargin = dp(8) })
 
         page.setOnApplyWindowInsetsListener { _, insets ->
             (scroll.layoutParams as FrameLayout.LayoutParams).apply {
@@ -3017,7 +8453,7 @@ class MainActivity : Activity() {
     private fun createScannerOption(target: ScanTarget, onSelect: (ScanTarget) -> Unit): SelectionOption {
         val selected = target == defaultScan()
         val title = label(target.label, 16f, INK, TypefaceStyle.MEDIUM)
-        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
@@ -3038,7 +8474,7 @@ class MainActivity : Activity() {
             addView(indicator, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(12) })
+            ).apply { marginStart = dp(12) })
         }
         return SelectionOption(row, title, indicator, 18).also { setSelectionState(it, selected, animate = false) }
     }
@@ -3049,7 +8485,7 @@ class MainActivity : Activity() {
     ): SelectionOption {
         val selected = discovery == defaultEndpointDiscovery()
         val title = label(discovery.label, 16f, INK, TypefaceStyle.MEDIUM)
-        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
@@ -3070,7 +8506,7 @@ class MainActivity : Activity() {
             addView(indicator, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(12) })
+            ).apply { marginStart = dp(12) })
         }
         return SelectionOption(row, title, indicator, 18).also { setSelectionState(it, selected, animate = false) }
     }
@@ -3078,7 +8514,7 @@ class MainActivity : Activity() {
     private fun createScanModeOption(mode: ScanMode, onSelect: (ScanMode) -> Unit): SelectionOption {
         val selected = mode == defaultScanMode()
         val title = label(mode.label, 16f, INK, TypefaceStyle.MEDIUM)
-        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
@@ -3099,7 +8535,7 @@ class MainActivity : Activity() {
             addView(indicator, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(12) })
+            ).apply { marginStart = dp(12) })
         }
         return SelectionOption(row, title, indicator, 18).also { setSelectionState(it, selected, animate = false) }
     }
@@ -3110,7 +8546,7 @@ class MainActivity : Activity() {
     ): SelectionOption {
         val selected = transport == defaultMasqueTransport()
         val title = label(transport.label, 16f, INK, TypefaceStyle.MEDIUM)
-        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
@@ -3131,7 +8567,7 @@ class MainActivity : Activity() {
             addView(indicator, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(12) })
+            ).apply { marginStart = dp(12) })
         }
         return SelectionOption(row, title, indicator, 18).also { setSelectionState(it, selected, animate = false) }
     }
@@ -3169,9 +8605,13 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t("Choose how MSN-GUARD connects"), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(4); bottomMargin = dp(24) })
+        ).apply { marginStart = dp(4); bottomMargin = dp(24) })
 
         val options = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // 3.4.31: the mode page lists every transport INCLUDING MasterDNS —
+        // it is a real connect choice — in enum order. Selection on this page
+        // goes through updateConnectionMode, not the rail, so the rail's
+        // filtered index space is not involved.
         Protocol.entries.forEachIndexed { index, protocol ->
             options.addView(createModeOption(protocol), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3223,17 +8663,29 @@ class MainActivity : Activity() {
             }
 
             val texts = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(protocol.label, 16f, INK, TypefaceStyle.MEDIUM))
-            texts.addView(label(protocol.description, 13f, MUTED), LinearLayout.LayoutParams(
+            texts.addView(label(protocol.label, 16f, INK, TypefaceStyle.MEDIUM).apply {
+                // RTL ROW RULE (3.4.25): the mode title pins to the row's START
+                // edge — right in Persian, left in English; unpinned TextViews
+                // stay physically left and read reversed in RTL.
+                gravity = Gravity.START
+                textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
+            })
+            texts.addView(label(protocol.description, 13f, MUTED).apply {
+                gravity = Gravity.START
+            }, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(2) })
 
             addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             if (selected) addView(label(Strings.t("CURRENT"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply {
-                letterSpacing = spacing(0.08f)
+                letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f)
+                // The badge pins to the END edge, opposite the title, in every
+                // locale (RTL ROW RULE 3.4.25).
+                gravity = Gravity.END
             }) else if (!protocol.androidAvailable) addView(label(Strings.t("DESKTOP ONLY"), 11f, MUTED, TypefaceStyle.MEDIUM).apply {
-                letterSpacing = spacing(0.05f)
+                letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.05f)
+                gravity = Gravity.END
             })
         }
     }
@@ -3428,12 +8880,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) })
-            // FOXY — one row like Warp Setting; the dedicated page owns the
-            // Firefox Accounts browser sign-in; MSN never collects the password or code.
-            body.addView(navRow(Strings.t("Foxy Account & Setting"), foxyAccountSummary()) { openFoxySettingScreen() }, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) })
+            // FOXY has its own top-level section above LANTERN now (like Warp and
+            // Lantern, it is a whole transport, not a connection detail); the
+            // dedicated page still owns the Firefox Accounts browser sign-in and
+            // MSN never collects the password or code.
             // Share over LAN, directly under the port it publishes.
             //
             // Moved out of the PSIPHON section: it is not Psiphon's any more. Every
@@ -3448,6 +8898,7 @@ class MainActivity : Activity() {
                 Strings.t("Share over LAN"),
                 lanSharingSubtitle(),
                 lanSharingEnabled() && lanSharingCapable(),
+                frameAccent = frameAccent(),
             ) { on ->
                 preferences().edit().putBoolean(CoreConfig.LAN_SHARING_PREF, on).apply()
                 ConnectionLog.record(
@@ -3518,7 +8969,7 @@ class MainActivity : Activity() {
         // Psiphon gets its own section: all three controls below are meaningless
         // unless the chain is armed, and grouping them says that structurally
         // instead of relying on the user to infer it from a mixed list.
-        content.addView(expandableSection(Strings.t("PSIPHON"), id = "PSIPHON") { body ->
+        content.addView(expandableSection(Strings.t("PSIPHON"), id = "PSIPHON", iconRes = R.drawable.ic_psiphon, iconSizeDp = 22) { body ->
             // The mode row sits FIRST: it decides the dial model for every connect,
             // and the two CDN fields below only exist to feed it. Reading order
             // matches the packet — mode first, then what the chain carries.
@@ -3567,6 +9018,7 @@ class MainActivity : Activity() {
                 // greyed, so it read as "off". Displaying the effective value makes the
                 // two agree.
                 chainArmed(Protocol.PSIPHON) && selectedProtocol == Protocol.PSIPHON,
+                frameAccent = frameAccent(),
             ) { armed ->
                 setChainArmed(armed, Protocol.PSIPHON)
                 renderChainCard()
@@ -3602,7 +9054,7 @@ class MainActivity : Activity() {
 
         // Tor section, mirroring the Psiphon one: the mode picker is the only
         // control, and it is meaningful regardless of what else is set.
-        content.addView(expandableSection(Strings.t("TOR"), id = "TOR") { body ->
+        content.addView(expandableSection(Strings.t("TOR"), id = "TOR", iconRes = R.drawable.ic_tor, iconSizeDp = 22) { body ->
             torModeRowRef = navRow(Strings.t("Connection mode"), torMode().label) {
                 chooseTorMode {
                     torModeRowRef?.setValue(torMode().label)
@@ -3656,6 +9108,7 @@ class MainActivity : Activity() {
                 // two states — show the stored one and grey availability
                 // instead, which names the real reason.
                 chainArmed(Protocol.TOR),
+                frameAccent = frameAccent(),
             ) { armed ->
                 setChainArmed(armed, Protocol.TOR)
                 renderChainCard()
@@ -3691,7 +9144,59 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(26) })
-        // Only after BOTH sections' rows are constructed and their refs assigned.
+
+        // FOXY — its own top-level section (same shape as LANTERN's), sitting
+        // above it. One row into the dedicated page, which owns the Firefox
+        // Accounts browser sign-in; MSN never collects the password or code.
+        content.addView(expandableSection(Strings.t("FOXY"), id = "FOXY", iconRes = R.drawable.ic_foxy, iconSizeDp = 22) { body ->
+            body.addView(navRow(Strings.t("Foxy Account & Setting"), foxyAccountSummary()) { openFoxySettingScreen() }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(26) })
+
+        // Lantern section, mirroring the Psiphon/Shard layout. Opening the
+        // server picker refreshes pings automatically (no separate button):
+        // Lantern keeps probing every server in the background, and each open
+        // also re-reads the latest probe results and re-ranks by them.
+        content.addView(expandableSection(Strings.t("LANTERN"), id = "LANTERN", iconRes = R.drawable.ic_lantern, iconSizeDp = 22) { body ->
+            lanternServerRow = navRow(Strings.t("Server"), lanternServerLabel()) {
+                chooseLanternServer { lanternServerRow?.setValue(lanternServerLabel()) }
+            }
+            body.addView(lanternServerRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+
+            // The DNS region (3.3.3): the manual override of the radio-based
+            // Iran detection. Takes effect on the next connect — the locale
+            // string is handed to the sidecar when it starts.
+            lanternDnsRow = navRow(Strings.t("Lantern DNS"), lanternDnsChoice().label) {
+                chooseLanternDns { lanternDnsRow?.setValue(lanternDnsChoice().label) }
+            }
+            body.addView(lanternDnsRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+
+            // The server pool (3.3.7): whether Lantern draws the pinned IR
+            // pool or the worldwide free pool. Takes effect on the next
+            // connect — RADIANCE_COUNTRY is read when the sidecar starts
+            // (both the connect path and the offline picker's list boot).
+            lanternPoolRow = navRow(Strings.t("Server pool"), lanternPoolChoice().label) {
+                chooseLanternPool { lanternPoolRow?.setValue(lanternPoolChoice().label) }
+            }
+            body.addView(lanternPoolRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(26) })
         //
         // This call used to sit right after the Psiphon rows, where torChainRowRef
         // and torRegionRowRef were still null — so the Tor rows were built and
@@ -3719,7 +9224,7 @@ class MainActivity : Activity() {
         // which is what the chain exists to achieve for Psiphon, and wrapping
         // fragmented TLS inside a second tunnel both doubles the latency and
         // destroys the fragmentation's effect — the DPI sees the outer tunnel.
-        content.addView(expandableSection(Strings.t("SHARD"), id = "SHARD") { body ->
+        content.addView(expandableSection(Strings.t("SHARD"), id = "SHARD", iconRes = R.drawable.ic_shard, iconSizeDp = 22) { body ->
             shardPoolRow = navRow(Strings.t("Node list"), shardPoolSummary()) {
                 // force = true: the whole point of tapping this is to bypass the
                 // six-hour interval the background job honours.
@@ -3788,7 +9293,7 @@ class MainActivity : Activity() {
                 hint = "e.g. 104.16.0.1"
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    rightMargin = dp(8)
+                    marginEnd = dp(8)
                 }
                 // Load current value if set
                 val prefs = profiled()
@@ -3871,6 +9376,7 @@ class MainActivity : Activity() {
                 Strings.t("Smart Split"),
                 SmartSplit.summary(this),
                 SmartSplit.enabled(this),
+                frameAccent = frameAccent(),
             ) { on ->
                 setSmartSplitEnabled(on)
                 smartSplitRow?.setSubtitle(SmartSplit.summary(this))
@@ -3972,6 +9478,29 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(8) })
+            // MSN 3.4.19: buy a coffee — the Persian button text stays Persian in
+            // every language (never routed through Strings.t), like the user asked.
+            body.addView(navRow("یک فنجان قهوه ☕", iconRes = R.drawable.ic_heart) {
+                openCoffeeScreen()
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+            // 3.4.86: the LAST row of ABOUT, after the coffee row and before the
+            // version label. Still the only place the id is shown, and still
+            // SlipNetLock.deviceId() — the same value the device lock compares
+            // against, so what is copied here is exactly what a profile bound to
+            // this phone accepts. Only the position changed.
+            val deviceId = SlipNetLock.deviceId(this)
+            body.addView(navRow(Strings.t("Device ID"), deviceId.ifBlank { "—" }) {
+                if (deviceId.isBlank()) return@navRow
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Device ID", deviceId))
+                toastShort(Strings.t("Copied to clipboard"))
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
             body.addView(label("MSN-GUARD ${appVersion()}", 11.5f, Sculpt.withAlpha(MUTED, 0.7f)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 letterSpacing = spacing(0.06f)
@@ -3996,7 +9525,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             dp(48),
             Gravity.TOP,
-        ).apply { leftMargin = dp(24); rightMargin = dp(24); topMargin = dp(8) })
+        ).apply { marginStart = dp(24); marginEnd = dp(24); topMargin = dp(8) })
 
         page.setOnApplyWindowInsetsListener { _, insets ->
             (scroll.layoutParams as FrameLayout.LayoutParams).apply {
@@ -4049,7 +9578,7 @@ class MainActivity : Activity() {
         })
         content.addView(label(Strings.t("Applied on your next connection"), 13.5f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-8); bottomMargin = dp(22) })
+        ).apply { marginStart = dp(48); topMargin = dp(-8); bottomMargin = dp(22) })
         // Title and current value are separate columns now, so a long value
         // (a manual endpoint) truncates on its own instead of shoving the title.
         fun addControl(title: String, value: String?, action: () -> Unit): OrbitSettingsRow =
@@ -4243,11 +9772,11 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(Strings.t("Adjust traffic-shape padding for filtered networks"), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         val options = mutableMapOf<ObfuscationProfile, SelectionOption>()
         ObfuscationProfile.entries.forEachIndexed { index, profile ->
             val title = label(profile.label, 16f, INK, TypefaceStyle.MEDIUM)
-            val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+            val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 orientation = LinearLayout.HORIZONTAL
@@ -4263,7 +9792,7 @@ class MainActivity : Activity() {
                 addView(indicator, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { leftMargin = dp(12) })
+                ).apply { marginStart = dp(12) })
                 setOnClickListener {
                     preferences().edit().putString(OBFUSCATION_PROFILE, profile.coreName).apply()
                     options.forEach { (item, option) -> setSelectionState(option, item == profile, animate = true) }
@@ -4347,7 +9876,9 @@ class MainActivity : Activity() {
             // that cannot share in SOCKS mode is Tor, and the one combination that
             // cannot share at all is a WARP transport in VPN mode — where the core
             // binds no listener because it is driving the TUN directly.
-            return if (selectedProtocol == Protocol.TOR && CoreConfig.proxyOnly(this)) {
+            return if (selectedProtocol == Protocol.LANTERN) {
+                Strings.t("Lantern requires whole-device VPN mode; LAN proxy sharing is not available")
+            } else if (selectedProtocol == Protocol.TOR && CoreConfig.proxyOnly(this)) {
                 Strings.t("Tor cannot run as a SOCKS proxy — set Tunnel type to VPN")
             } else if (selectedProtocol == Protocol.SHARD) {
                 Strings.t("SHARD shares from VPN mode — set Tunnel type to VPN")
@@ -4389,6 +9920,7 @@ class MainActivity : Activity() {
      *    which is what the old "Psiphon only" wording was really describing.
      */
     private fun lanSharingCapable(): Boolean = when (selectedProtocol) {
+        Protocol.LANTERN -> false
         Protocol.PSIPHON -> true
         Protocol.TOR -> !CoreConfig.proxyOnly(this)
         // VPN mode only, and that is not a limitation — SHARD has no proxy mode at
@@ -4509,6 +10041,551 @@ class MainActivity : Activity() {
      * Auto. Hiding is deliberate rather than disabling: a disabled row invites
      * the user to tap it, and there is nothing to type until the mode is on.
      */
+    // ---- Lantern server picking ----
+
+    /** One entry of the sidecar's /servers snapshot. */
+    private data class LanternServerOption(
+        val tag: String,
+        /** Display name: flag + numbered city (or country/tag fallback). */
+        val title: String,
+        val city: String,
+        val country: String,
+        val countryCode: String,
+        val pingMs: Long,
+        val probed: Boolean,
+    )
+
+    /** Small cache so the row label can render without blocking the UI thread. */
+    @Volatile private var lanternServersCache: List<LanternServerOption> = emptyList()
+
+    /** True when the last snapshot said selection is automatic (not pinned). */
+    @Volatile private var lanternAutoSelected = true
+
+    /** Tag of the server the tunnel is currently actually using, per the sidecar. */
+    @Volatile private var lanternCurrentTag: String = ""
+
+    /**
+     * True while the Lantern server picker sheet is on screen. The background
+     * probe thread checks it before repainting from a fresh snapshot, so a
+     * sheet the user already closed is not silently parsed behind them, and
+     * the ping refresh knows whether anyone is waiting for its result.
+     */
+    @Volatile private var lanternPickerOpen = false
+
+    /** The open Server sheet's dialog, so a background refresh can rebuild it
+     *  in place instead of forcing the user to back out and re-enter. */
+    @Volatile private var lanternServerSheet: Dialog? = null
+
+    /** The `after` callback of the currently open Lantern Server sheet. */
+    private var lanternPickerAfter: (() -> Unit)? = null
+
+    /** True while the sheet is being dismissed only to be reopened with fresh
+     *  data; the dismiss handler must not treat that as the user closing it. */
+    private var lanternSheetReopening = false
+
+    /** When the current server snapshot was fetched (0 = unknown/legacy cache). */
+    @Volatile private var lanternServersFetchedAt = 0L
+
+    /**
+     * Last snapshot persisted by [parseLanternSnapshot], so the picker still
+     * lists servers/countries while Lantern is disconnected (the sidecar only
+     * runs while connected; without this cache the sheet would show nothing).
+     */
+    private val lanternServersCachePref = "lantern_servers_cache_json"
+
+    /**
+     * Country name to ISO code, the fallback path when Lantern's metadata
+     * carries no country_code. Keys are matched case-insensitively; the
+     * aliases cover the spellings Lantern is known to emit ("USA",
+     * "United States of America", ...).
+     */
+    private val lanternCountryCodes = mapOf(
+        "Germany" to "DE", "Netherlands" to "NL", "United States" to "US",
+        "United States of America" to "US", "USA" to "US", "U.S." to "US",
+        "U.S.A." to "US", "America" to "US",
+        "United Kingdom" to "GB", "Great Britain" to "GB", "Britain" to "GB",
+        "England" to "GB", "UK" to "GB",
+        "Singapore" to "SG", "Japan" to "JP", "Hong Kong" to "HK",
+        "Hong Kong SAR" to "HK", "Hongkong" to "HK", "France" to "FR",
+        "Canada" to "CA", "India" to "IN", "Brazil" to "BR",
+        "Switzerland" to "CH", "Spain" to "ES", "Italy" to "IT",
+        "Turkey" to "TR", "Turkiye" to "TR",
+        "United Arab Emirates" to "AE", "UAE" to "AE", "U.A.E." to "AE",
+        "Poland" to "PL", "Sweden" to "SE",
+        "Norway" to "NO", "Denmark" to "DK", "Finland" to "FI",
+        "Ireland" to "IE", "Belgium" to "BE", "Austria" to "AT",
+        "Romania" to "RO", "Czech Republic" to "CZ", "Czechia" to "CZ",
+        "Ukraine" to "UA", "Russia" to "RU", "Russian Federation" to "RU",
+        "Mexico" to "MX", "Argentina" to "AR",
+        "Chile" to "CL", "Colombia" to "CO", "South Africa" to "ZA",
+        "Nigeria" to "NG", "Kenya" to "KE", "Egypt" to "EG",
+        "Indonesia" to "ID", "Vietnam" to "VN", "Viet Nam" to "VN",
+        "Thailand" to "TH",
+        "Malaysia" to "MY", "South Korea" to "KR", "Republic of Korea" to "KR",
+        "Korea" to "KR", "Taiwan" to "TW",
+        "Australia" to "AU", "New Zealand" to "NZ", "Israel" to "IL",
+        "Portugal" to "PT", "Greece" to "GR", "Hungary" to "HU",
+        "Bulgaria" to "BG", "Serbia" to "RS", "Latvia" to "LV",
+        "Estonia" to "EE", "Lithuania" to "LT", "Saudi Arabia" to "SA",
+        "Qatar" to "QA", "Kazakhstan" to "KZ", "Azerbaijan" to "AZ",
+        "Armenia" to "AM", "Georgia" to "GE", "Moldova" to "MD",
+        "Slovakia" to "SK", "Slovenia" to "SI", "Croatia" to "HR",
+        "Philippines" to "PH", "Pakistan" to "PK", "Bangladesh" to "BD",
+        "Sri Lanka" to "LK", "Nepal" to "NP", "Kuwait" to "KW",
+        "Oman" to "OM", "Bahrain" to "BH", "Jordan" to "JO",
+        "Morocco" to "MA", "Tunisia" to "TN", "Algeria" to "DZ",
+        "Peru" to "PE", "Uruguay" to "UY", "Venezuela" to "VE",
+        "Ecuador" to "EC", "Bolivia" to "BO", "Paraguay" to "PY",
+        "Iceland" to "IS", "Luxembourg" to "LU", "Malta" to "MT",
+        "Cyprus" to "CY", "Albania" to "AL", "Montenegro" to "ME",
+        "North Macedonia" to "MK", "Macedonia" to "MK",
+        "Bosnia and Herzegovina" to "BA",
+    )
+
+    /**
+     * Lowercase view of the alias table. The fallback lookup normalizes the
+     * server's country name with lowercase(), so without this the whole
+     * table was DEAD — every key here is stored capitalized and the lookup
+     * could never hit (v3.2.27 audit: missing flags, e.g. Ashburn/USA when
+     * country_code is absent).
+     */
+    private val lanternCountryCodesLower: Map<String, String> by lazy {
+        lanternCountryCodes.entries.associate { (k, v) -> k.lowercase() to v }
+    }
+
+    /** Flag emoji from Lantern's ISO code first, country name as fallback. */
+    private fun lanternFlag(countryCode: String, country: String): String {
+        val normalized = countryCode.trim().uppercase()
+        val code = if (normalized.length == 2 && normalized.all { it in 'A'..'Z' }) {
+            normalized
+        } else {
+            lanternCountryCodesLower[country.trim().lowercase()] ?: return ""
+        }
+        val sb = StringBuilder(2)
+        for (c in code) sb.append(Character.toChars(0x1F1E6 + (c - 'A')))
+        return sb.toString()
+    }
+
+    /**
+     * Label for the server row. Shows the pinned server when one is stored,
+     * otherwise "Automatic" with the current server as the value.
+     */
+    private fun lanternServerLabel(): String {
+        val stored = LanternEngine.storedServerSelection(this)
+        if (stored.isBlank()) return Strings.t("Automatic")
+        // Prefer the cached city/country name; the raw tag only shows before
+        // the first snapshot lands.
+        return lanternServersCache.firstOrNull { it.tag == stored }?.title ?: stored
+    }
+
+    /**
+     * Parse a /servers snapshot into the picker cache: server list, auto
+     * state, currently active tag. Shared by the open-and-show flow and the
+     * post-refresh reload so both stay in sync.
+     *
+     * Offline behavior: when the sidecar is down (Lantern disconnected) the
+     * caller passes null and the last persisted snapshot is reused, so the
+     * picker still shows servers and countries — pings then reflect the last
+     * connected session until the next connect refreshes them.
+     */
+    private fun parseLanternSnapshot(raw: JSONObject?, trustCurrent: Boolean = true) {
+        val snapshot = raw ?: run {
+            val cached = preferences().getString(lanternServersCachePref, null) ?: return
+            runCatching { JSONObject(cached) }.getOrNull() ?: return
+        }
+        if (raw != null) {
+            // An empty live snapshot (sidecar booted but Radiance has not
+            // fetched its config yet) must NOT overwrite the last good cache —
+            // otherwise the picker goes permanently empty offline after one
+            // unlucky open (v3.2.27 audit). Keep the old cache; the live
+            // refresh loop will repopulate momentarily.
+            val incoming = snapshot.optJSONArray("servers")
+            if (incoming == null || incoming.length() == 0) {
+                val cached = preferences().getString(lanternServersCachePref, null)
+                val cachedSnapshot = cached?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (cachedSnapshot != null) return parseLanternSnapshot(null, trustCurrent)
+                return
+            }
+            preferences().edit().putString(
+                lanternServersCachePref,
+                snapshot.put("fetched_at_epoch_ms", System.currentTimeMillis()).toString(),
+            ).apply()
+        }
+        lanternServersFetchedAt = snapshot.optLong("fetched_at_epoch_ms", 0L)
+        lanternAutoSelected = snapshot.optBoolean("auto", true)
+        // The "current" marker is a LIVE fact. When the tunnel is up but the
+        // live /servers read failed (a busy tunnel makes the request time out —
+        // same failure class as the speed-counter bug) the cached snapshot's
+        // "current" is some PREVIOUS session's server, and badging that row
+        // (Italy "Current" while connected to Germany, v3.2.30 report) is a
+        // lie. Offline (tunnel down) the cached value is our best knowledge and
+        // stays.
+        lanternCurrentTag = if (trustCurrent) snapshot.optString("current", "") else ""
+        val list = snapshot.optJSONArray("servers") ?: return
+        val servers = mutableListOf<LanternServerOption>()
+        for (i in 0 until list.length()) {
+            val entry = list.optJSONObject(i) ?: continue
+            val tag = entry.optString("tag", "")
+            if (tag.isBlank()) continue
+            servers.add(
+                LanternServerOption(
+                    tag = tag,
+                    title = "", // assigned below, after sort + numbering
+                    city = entry.optString("city", ""),
+                    country = entry.optString("country", ""),
+                    countryCode = entry.optString("country_code", ""),
+                    pingMs = entry.optLong("ping_ms", 0),
+                    probed = entry.optBoolean("probed", false),
+                ),
+            )
+        }
+        // Fastest first; servers that never answered a probe keep their
+        // relative order at the end of the list.
+        servers.sortWith(compareBy({ !it.probed }, { it.pingMs }))
+        // Number repeated cities in ping order, like the official app
+        // ("Frankfurt 1", "Frankfurt 2", ...); a unique city stays unnumbered.
+        // Within a city the numbering follows the servers' TAG order (stable
+        // across refreshes), NOT the ping-sorted position — pings change every
+        // probe round, and a server the user knows as "Frankfurt 2" must not
+        // become "Frankfurt 1" an hour later (v3.2.27 audit).
+        val totals = HashMap<String, Int>()
+        for (server in servers) {
+            val key = "${server.city}|${server.country}"
+            totals[key] = (totals[key] ?: 0) + 1
+        }
+        val tagOrder = HashMap<String, Int>()
+        servers.groupBy { "${it.city}|${it.country}" }.forEach { (_, group) ->
+            group.sortedBy { it.tag }.forEachIndexed { idx, server ->
+                tagOrder["${server.city}|${server.country}|${server.tag}"] = idx + 1
+            }
+        }
+        val seen = HashMap<String, Int>()
+        // Display order stays ping-sorted; only the WITHIN-CITY number comes
+        // from the stable tag rank.
+        val numbered = servers.map { server ->
+            val key = "${server.city}|${server.country}"
+            seen[key] = (seen[key] ?: 0) + 1
+            val base = server.city.ifBlank { server.country.ifBlank { server.tag } }
+            val flag = lanternFlag(server.countryCode, server.country)
+            val name = when {
+                server.city.isNotBlank() && (totals[key] ?: 0) > 1 ->
+                    "$base ${tagOrder["$key|${server.tag}"] ?: seen[key]}"
+                else -> base
+            }
+            server.copy(title = if (flag.isBlank()) name else "$flag $name")
+        }
+        lanternServersCache = numbered
+        ConnectionLog.record(
+            "Lantern: server list loaded (${numbered.size} servers, ${if (raw != null) "live" else "cached"})"
+        )
+    }
+
+    /** Fetch the server list off the UI thread; [after] runs on the UI thread. */
+    private fun loadLanternServers(after: (List<LanternServerOption>) -> Unit) {
+        Thread {
+            var snapshot = LanternEngine.serversSnapshot()
+            if (snapshot == null && LanternEngine.isRunning) {
+                // Connected but the default 2s read timed out — a busy tunnel
+                // does exactly that. One retry with a longer budget before the
+                // fallback, or the picker falls back to the cache and the
+                // current marker lies.
+                snapshot = LanternEngine.serversSnapshot(timeoutMs = 5_000)
+            }
+            if (snapshot == null) {
+                val cacheEmpty = preferences().getString(lanternServersCachePref, null).isNullOrBlank()
+                if (cacheEmpty) {
+                    // First offline open with nothing cached yet: boot the
+                    // Lantern core list-only (no tunnel), like the official
+                    // app whose core runs while its VPN is off.
+                    ConnectionLog.record("Lantern: starting the core for the offline server list")
+                    // A previous sidecar may still be mid-shutdown; without this
+                    // guard the IllegalStateException escaped the picker thread
+                    // silently and the refresh just never happened.
+                    val booted = runCatching { LanternEngine.ensureSidecar(this@MainActivity) }
+                        .onFailure { ConnectionLog.record("Lantern: list boot failed: ${it.message}") }
+                        .getOrDefault(false)
+                    if (booted) {
+                        snapshot = LanternEngine.serversSnapshot(timeoutMs = 5_000)
+                        if (snapshot == null) {
+                            // The control socket answers the moment the sidecar
+                            // process is up, but Radiance's config fetch
+                            // (user-create + POST /config-new) can take well past
+                            // the 5s read on the raw Iranian link — so the sheet
+                            // used to open with "Automatic" only and the servers
+                            // appeared just after backing out and re-entering
+                            // (field report). Wait for the config here behind a
+                            // visible progress sheet, bounded so a dead network
+                            // still opens the picker with its empty-state text.
+                            snapshot = awaitLanternServerConfig()
+                        }
+                    }
+                }
+            }
+            // Live snapshot ⇒ trust its "current". Cache while CONNECTED ⇒
+            // the cached current belongs to a previous session; suppress it.
+            parseLanternSnapshot(
+                snapshot,
+                trustCurrent = snapshot != null || !LanternEngine.isRunning,
+            )
+            runOnUiThread { after(lanternServersCache) }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Waits for the just-booted list-only sidecar to finish its first config
+     * fetch (worker-thread context — [loadLanternServers] only). Shows a small
+     * centered progress sheet while waiting so the Server row's tap does not
+     * look frozen, then dismisses it and returns the snapshot (null on
+     * timeout — the picker then opens with its empty-state text as before).
+     */
+    private fun awaitLanternServerConfig(): JSONObject? {
+        val loading = java.util.concurrent.atomic.AtomicReference<Dialog?>(null)
+        runOnUiThread {
+            val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+            val bar = ProgressBar(this).apply {
+                isIndeterminate = true
+                indeterminateDrawable?.setTint(primary)
+            }
+            dialog.setContentView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(32), dp(32), dp(32), dp(32))
+                background = roundedBackground(SURFACE, 28, SURFACE)
+                addView(bar, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                })
+                // WRAP_CONTENT both ways: the caption must measure its real
+                // width (see the app-scan page note — a MATCH_PARENT child in
+                // a WRAP_CONTENT box lays out 44dp wide and clips the text).
+                addView(label(Strings.t("Fetching Lantern servers…"), 14f, MUTED).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(16), 0, 0)
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ))
+            })
+            dialog.show()
+            loading.set(dialog)
+        }
+        try {
+            // 60s, not 25: the raw Iranian link regularly needs longer than
+            // the old bound, and the sheet opening empty was exactly the
+            // back-out-and-re-enter the field report described. The progress
+            // sheet keeps the wait visible, and a dead network still falls
+            // through to the empty-state text after the bound.
+            val deadline = System.currentTimeMillis() + 60_000L
+            var snapshot: JSONObject? = null
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(1_500L)
+                val candidate = LanternEngine.serversSnapshot(timeoutMs = 3_000)
+                // The CONTROL socket answers the moment the sidecar process
+                // is up, but /servers lists nothing until Radiance has
+                // APPLIED its fetched config — a non-null answer with an
+                // empty array was the actual first-open bug: the wait loop
+                // below returned on the first empty read and the sheet opened
+                // with "Automatic" only (3.2.48). The gate is a NON-EMPTY
+                // list; null (control not ready yet) keeps polling.
+                if (candidate != null &&
+                    (candidate.optJSONArray("servers")?.length() ?: 0) > 0
+                ) {
+                    snapshot = candidate
+                    break
+                }
+            }
+            return snapshot
+        } finally {
+            // Both runOnUiThread blocks are posted from this same worker thread
+            // in order, so the dismiss cannot run before the show.
+            runOnUiThread { loading.get()?.dismiss() }
+        }
+    }
+
+    /**
+     * Server picker sheet. Opening it automatically refreshes every server's
+     * ping (Radiance re-probes and re-ranks; no separate refresh button) while
+     * the sheet itself shows the latest known values right away. A server that
+     * never answered a probe shows "no ping" and is still selectable — the
+     * official app behaves the same way — and "Automatic" always stays first.
+     * With the sidecar down the sheet explains that the list refreshes on the
+     * next connect and only offers Automatic.
+     */
+    private fun chooseLanternServer(after: (() -> Unit)? = null) {
+        // Every open triggers a fresh probe round in the background; while
+        // connected it runs through the live tunnel, and while disconnected
+        // the core boots list-only so pings still refresh offline.
+        lanternPickerOpen = true
+        lanternPickerAfter = after
+        Thread {
+            // Connected: re-probe through the live tunnel. Disconnected: boot
+            // the core list-only (official-app parity) so pings still refresh.
+            val sidecarUp = LanternEngine.isRunning || runCatching {
+                LanternEngine.ensureSidecar(this@MainActivity)
+            }.onFailure {
+                ConnectionLog.record("Lantern: picker sidecar boot failed: ${it.message}")
+            }.getOrDefault(false)
+            if (sidecarUp) {
+                // Probe-cost guard (v3.2.27 audit): a full probe round hits
+                // every server — up to 95s of requests. Through the live
+                // tunnel that rides the VPN the user already pays for; a
+                // list-only sidecar probes on the RAW carrier link, so on
+                // mobile data the round is skipped (cached pings are shown)
+                // and runs again on the next Wi-Fi open or connect.
+                val probesViaTunnel = LanternEngine.isRunning
+                val onWifi = isLanternProbeWifi()
+                if (probesViaTunnel || onWifi) {
+                    val refreshError = LanternEngine.refreshServerPings()
+                    ConnectionLog.record(
+                        if (refreshError == null) "Lantern: server pings refreshed"
+                        else "Lantern: ping refresh failed: $refreshError",
+                    )
+                } else {
+                    ConnectionLog.record("Lantern: ping refresh skipped on mobile data (cached pings shown)")
+                }
+                if (lanternPickerOpen) {
+                    val fresh = LanternEngine.serversSnapshot(timeoutMs = 5_000)
+                    if (fresh != null) {
+                        val before = lanternServersCache.map { it.tag }.toSet()
+                        parseLanternSnapshot(
+                            fresh,
+                            trustCurrent = fresh != null || !LanternEngine.isRunning,
+                        )
+                        val afterTags = lanternServersCache.map { it.tag }.toSet()
+                        // Any server-list change (rare with the geo-served IR
+                        // pool, but possible after a sidecar reboot)
+                        // rebuilds the OPEN sheet in place — the field report's
+                        // whole complaint was needing to back out and re-enter
+                        // to see the new list. Ping-only changes keep the open
+                        // sheet (pings re-render on the next open; a silent
+                        // mid-look rebuild for a number is churn, not help).
+                        if (lanternPickerOpen && before != afterTags) {
+                            runOnUiThread { reopenLanternServerSheetIfOpen() }
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        // Meanwhile build the sheet from the current snapshot so it opens
+        // immediately with live values.
+        loadLanternServers { servers -> openLanternServerSheet(servers) }
+    }
+
+    /**
+     * The DNS region picker (3.3.3). Says when it takes effect, because it
+     * does not take effect now: the locale string is read when the sidecar
+     * process starts, i.e. at the next connect.
+     */
+    private fun chooseLanternDns(after: (() -> Unit)? = null) = showChoiceSheet(
+        title = Strings.t("Lantern DNS"),
+        subtitle = Strings.t("The DNS the Lantern tunnel resolves through · applies next connection"),
+        options = LanternDnsRegion.entries.toList(),
+        selected = lanternDnsChoice(),
+        label = { it.label },
+        description = { it.description },
+    ) { chosen ->
+        preferences().edit().putString(CoreConfig.LANTERN_DNS_REGION, chosen.coreName).apply()
+        ConnectionLog.record("Lantern DNS region set to ${chosen.coreName} (next connect)")
+        after?.invoke()
+    }
+
+    /**
+     * Builds the Server sheet from [servers]. Kept separate from
+     * [chooseLanternServer] so a background refresh can REBUILD the open sheet
+     * in place (see [reopenLanternServerSheetIfOpen]) — the field report's
+     * complaint was that new data only appeared after backing out and
+     * re-entering.
+     */
+    private fun openLanternServerSheet(servers: List<LanternServerOption>) {
+            val options = listOf<LanternServerOption?>(null) + servers.map { it as LanternServerOption? }
+            val selectedTag = LanternEngine.storedServerSelection(this)
+            val selected = options.firstOrNull {
+                (it == null && selectedTag.isBlank()) || (it?.tag == selectedTag)
+            }
+            showChoiceSheet(
+                title = Strings.t("Server"),
+                subtitle = if (servers.isEmpty()) {
+                    Strings.t("Connect with Lantern once, then pick a server here")
+                } else {
+                    // Cache age: tells the user how fresh the pings are, which
+                    // the audit flagged as invisible (no TTL surface at all).
+                    val ageMin = if (lanternServersFetchedAt > 0L) {
+                        ((System.currentTimeMillis() - lanternServersFetchedAt) / 60_000L).coerceAtLeast(0L)
+                    } else 0L
+                    val age = when {
+                        lanternServersFetchedAt <= 0L -> ""
+                        ageMin < 1L -> " · ${Strings.t("updated just now")}"
+                        ageMin < 60L -> " · ${Strings.t("updated")} ${ageMin}m"
+                        else -> " · ${Strings.t("updated")} ${ageMin / 60L}h"
+                    }
+                    Strings.t("Pick the Lantern server to use") + age
+                },
+                options = options,
+                selected = selected,
+                label = { it?.title ?: Strings.t("Automatic") },
+                description = { option ->
+                    if (option == null) {
+                        Strings.t("Auto - Lantern picks and follows the fastest server")
+                    } else {
+                        val ping = if (option.probed) "${option.pingMs} ms" else Strings.t("no ping")
+                        val current = if (option.tag == lanternCurrentTag) " · ${Strings.t("current")}" else ""
+                        val where = option.country.ifBlank { option.city }
+                        if (where.isBlank()) "$ping$current" else "$where · $ping$current"
+                    }
+                },
+                scrollable = true,
+                onDismiss = {
+                    // A dismiss that happens only to rebuild the sheet with
+                    // fresh data is not the user closing it.
+                    if (!lanternSheetReopening) {
+                        lanternPickerOpen = false
+                        lanternPickerAfter = null
+                    }
+                    lanternServerSheet = null
+                },
+                onShown = { lanternServerSheet = it },
+            ) { chosen ->
+                val tag = chosen?.tag ?: ""
+                LanternEngine.storeServerSelection(this, tag)
+                // Live-apply only if the sidecar is up; otherwise the stored
+                // choice is applied right after the next connect (deferred).
+                val error = LanternEngine.selectServer(tag)
+                val message = when {
+                    chosen == null -> "Lantern: server selection set to automatic"
+                    error == null -> "Lantern: server pinned to ${chosen.title} (${chosen.tag})"
+                    else -> "Lantern: server choice stored, applying on next connect ($error)"
+                }
+                ConnectionLog.record(message)
+                lanternPickerAfter?.invoke()
+            }
+    }
+
+    /**
+     * Rebuilds the open Server sheet with the latest [lanternServersCache].
+     * No-op unless the picker is actually open; safe to call from the UI
+     * thread after a background refresh changed the server set.
+     */
+    private fun reopenLanternServerSheetIfOpen() {
+        if (!lanternPickerOpen) return
+        val sheet = lanternServerSheet ?: return
+        lanternSheetReopening = true
+        try {
+            sheet.dismiss()
+        } finally {
+            lanternSheetReopening = false
+        }
+        openLanternServerSheet(lanternServersCache)
+    }
+
+    /** Wi-Fi check for the offline probe guard: probes only on Wi-Fi when the
+     *  Lantern tunnel is down (a list-only sidecar probes on the raw link). */
+    private fun isLanternProbeWifi(): Boolean = try {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+    } catch (_: Exception) {
+        false
+    }
+
     private fun refreshPsiphonModeRows() {
         // The three rows above the chain switch are Psiphon's dial model. On any
         // other transport they are inert — WoW/MASQUE/WireGuard never read them —
@@ -4585,7 +10662,7 @@ class MainActivity : Activity() {
             setLines(4)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = roundedBackground(SURFACE_VARIANT, 16, SURFACE_VARIANT)
+            background = roundedBackground(SURFACE_VARIANT, 16, frameStroke(SURFACE_VARIANT))
         }
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4599,7 +10676,7 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(description, 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         sheet.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { height = dp(140) })
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         buttons.addView(createSettingsButton(Strings.t("Clear")) {
@@ -4611,7 +10688,7 @@ class MainActivity : Activity() {
             preferences().edit().putString(pref, field.text.toString()).apply()
             after()
             dialog.dismiss()
-        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
         sheet.addView(buttons, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(16) })
         dialog.setContentView(FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(16))
@@ -4651,7 +10728,7 @@ class MainActivity : Activity() {
                 } else if (mode == TorManager.TorMode.MANUAL) {
                     TorManualBridges.summary(this)
                 } else {
-                    mode.description
+                    mode.localizedDescription
                 }
             },
             scrollable = false,
@@ -4727,7 +10804,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
         sheet.addView(field, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(132),
         ))
@@ -4778,7 +10855,7 @@ class MainActivity : Activity() {
             } else {
                 toastShort(Strings.t("Saved — applies on the next connect"))
             }
-        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
         sheet.addView(buttons, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
         ).apply { topMargin = dp(16) })
@@ -4940,7 +11017,7 @@ class MainActivity : Activity() {
             options = AppAppearance.Mode.entries.toList(),
             selected = AppAppearance.mode(this),
             label = { mode -> mode.label },
-            description = { mode -> mode.description },
+            description = { mode -> mode.localizedDescription },
         ) { chosen ->
             if (chosen == AppAppearance.mode(this)) return@showChoiceSheet
             AppAppearance.setMode(this, chosen)
@@ -5099,6 +11176,10 @@ class MainActivity : Activity() {
                 // is crisp joined-script and "中文" has full glyph coverage even
                 // on a device whose system font lacks them.
                 typeface = faceFor(code)
+                // RTL ROW RULE (3.4.25): the language NAME pins to the row's
+                // START edge; the checkmark lands at the END edge.
+                gravity = Gravity.START
+                textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
             }
             val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM)
                 .apply { letterSpacing = spacing(0.08f) }
@@ -5115,7 +11196,7 @@ class MainActivity : Activity() {
                 addView(indicator, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { leftMargin = dp(12) })
+                ).apply { marginStart = dp(12) })
                 setOnClickListener {
                     AppLanguage.set(this@MainActivity, code)
                     ConnectionLog.record("First-run language chosen: ${AppLanguage.label(code)}")
@@ -5157,6 +11238,329 @@ class MainActivity : Activity() {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setDimAmount(0.62f)
             setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // MSN 3.4.20: the coffee popup — the author's note on fresh installs.
+    //
+    // WHEN: after the user picks the first-run language, and ONLY when the
+    // active language is English or Persian (explicit user requirement:
+    // Chinese/Russian users must not see it). Re-checked on every foreground
+    // launch; "بعداً" re-arms it 7 days from the CURRENT launch day, so the
+    // app "knows" the install day without any background machinery — the
+    // EXIT-STOP rule: no JobScheduler, no WorkManager, no alarms, no
+    // battery. The day is a plain preference; clearing app data is a new
+    // install by definition and shows it again. The ✕ at the top closes
+    // the popup with exactly the «بعداً» behavior.
+    // ─────────────────────────────────────────────────────────────────
+    @Suppress("UNREACHABLE_CODE")
+    private fun maybeShowCoffeePopup() {
+        // 2026-12-06: the coffee popup is switched OFF for now. The function,
+        // showCoffeePopup(), the arm/dismiss helpers, both state keys, the
+        // strings and the «یک فنجان قهوه ☕» settings row all stay exactly as
+        // they are — deleting this one return brings the popup back.
+        return
+        val lang = AppLanguage.current()
+        if (lang != "en" && lang != "fa") return  // only English or Persian
+        val prefs = preferences()
+        // The 7-day grace: never in the first week of the app's life on this
+        // device. firstInstallTime comes from the package manager — it survives
+        // clearing data/logs (only an uninstall resets it), exactly the "the
+        // app must remember the install day" the spec asked for.
+        val installAt = packageManager.getPackageInfo(packageName, 0).firstInstallTime
+        if (System.currentTimeMillis() < installAt + 7L * 24 * 60 * 60 * 1000) return
+        when (prefs.getInt(COFFEE_POPUP_STATE, COFFEE_POPUP_UNDECIDED)) {
+            COFFEE_POPUP_NEVER -> return
+            else -> {
+                val dueAt = prefs.getLong(COFFEE_POPUP_DUE_AT, 0L)
+                if (dueAt > 0L && System.currentTimeMillis() < dueAt) return
+            }
+        }
+        showCoffeePopup()
+    }
+
+    private fun showCoffeePopup() {
+        val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(false)
+
+        // The card: rounded 28dp like the first-run sheet, the ✕ on its head.
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(10), dp(24), dp(24))
+            background = roundedBackground(SURFACE, 28, SURFACE)
+        }
+
+        // The ✕ head row — same behavior as «بعداً»: dismiss and arm +7 days.
+        val headRow = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        val closeX = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(MUTED)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(12), dp(12), dp(12), dp(4))
+        }
+        closeX.setOnClickListener { dismissCoffeeAsLater(dialog) }
+        headRow.addView(closeX)
+        card.addView(headRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        card.addView(label("☕ یک فنجان قهوه", 22f, INK, TypefaceStyle.MEDIUM).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+        })
+        // The note is the popup's whole message; never translated, never
+        // re-worded — the author's voice, exactly as the user wrote it.
+
+        val message = label(
+            "درود دوستان، بنده MSN-GUARD رو تنهایی ساختم، با کلی زحمت و صرف زمان و تست و خطا، فقط برای اینکه یه چیزی داشته باشیم که وقتی اینترنت سخت می‌شه، واقعاً کار کنه.\n" +
+                "از اول هم قرارم این بوده که این برنامه همیشه رایگان بمونه. نه اشتراک می‌فروشم و نه قراره یه روز بیدار بشید ببینید یه قابلیتش قفل شده.\n" +
+                "ولی نگه داشتنش خرج داره؛ وقت، سرور، تست روی گوشی‌های مختلف... اگه MSN-GUARD یه جایی به کارتون اومده، یه لبخند کوچیک رو لبتون آورده، یا یه شب که همه‌چی قطع بود وصلتون کرده، می‌تونید با یه فنجان قهوه ازم تشکر کنید ☕\n" +
+                "اجباری نیست، اصلاً. همین که اینجایید و ازش استفاده می‌کنید، خودش بزرگ‌ترین حمایته. ولی اگه دوست داشتید، هر فنجون قهوه یعنی یه ساعت بیشتر وقت برای آپدیت بعدی، یه باگ کمتر، یه سرور بهتر.\n" +
+                "☕ یه قهوه مهمونم کن\n" +
+                "مرسی که هستید.",
+            13.5f, INK,
+        ).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            typeface = faceFor("fa")
+        }
+        card.addView(message, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(10) })
+
+        // The three buttons in the Foxy action-button family, each with its
+        // own colored ring: coffee = green, «بعداً» = blue, «دیگه نشون نده» =
+        // quiet divider grey.
+        val buttonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(0), dp(18), dp(0), dp(0))
+        }
+        val coffeeBtn = foxyActionButton("یه قهوه مهمونم کن ☕", true).apply {
+            setTextColor(foxyC(0xFF27C93F, 0xFF0A7340))
+            background = roundedBackground(Color.TRANSPARENT, 10, foxyC(0xFF27C93F, 0xFF17A05E), 2)
+        }
+        coffeeBtn.setOnClickListener {
+            preferences().edit().putInt(COFFEE_POPUP_STATE, COFFEE_POPUP_NEVER).apply()
+            dialog.dismiss()
+            openLink("https://daramet.com/MSN.GUARD")
+        }
+        val laterBtn = foxyActionButton("بعداً", true).apply {
+            setTextColor(palette.neonBlue)
+            background = roundedBackground(Color.TRANSPARENT, 10, palette.neonBlue, 2)
+        }
+        laterBtn.setOnClickListener { dismissCoffeeAsLater(dialog) }
+        val neverBtn = foxyActionButton("دیگه نشون نده", true).apply {
+            setTextColor(foxyC(0xFFFF5F56, 0xFFDC2626))
+            background = roundedBackground(Color.TRANSPARENT, 10, foxyC(0xFFFF5F56, 0xFFDC2626), 2)
+        }
+        neverBtn.setOnClickListener {
+            preferences().edit().putInt(COFFEE_POPUP_STATE, COFFEE_POPUP_NEVER).apply()
+            dialog.dismiss()
+        }
+        // 3.4.22: the row order. The popup window is direction-mirrored
+        // (mirrorDialog), so the FIRST child sits at the START edge — the
+        // RIGHT in RTL Persian, the LEFT in LTR English. The user's spec
+        // (right-to-left): coffee on the right, «بعداً» middle, «دیگه نشون
+        // نده» left. So coffee is child #1 in BOTH locales, and the row
+        // reads naturally in each.
+        val order = listOf(coffeeBtn, laterBtn, neverBtn)
+        val weights = listOf(1.45f, 0.85f, 1.2f)
+        order.forEachIndexed { i, btn ->
+            buttonsRow.addView(btn, LinearLayout.LayoutParams(
+                0, dp(44), weights[i],
+            ).apply {
+                marginStart = if (i == 0) 0 else dp(8)
+            })
+        }
+        card.addView(buttonsRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        // Long Persian message → the card scrolls; ScrollView inside a
+        // WRAP_CONTENT dialog window never exceeds the screen (Android caps
+        // it) — the language sheet uses the same pattern with its 72dp rows.
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        scroll.addView(card, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        dialog.setContentView(FrameLayout(this).apply {
+            setPadding(dp(16), 0, dp(16), dp(16))
+            addView(scroll, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        })
+        // Any dismiss path that did not record a choice (back button) behaves
+        // like «بعداً»: never nag on every launch.
+        dialog.setOnDismissListener {
+            if (preferences().getInt(COFFEE_POPUP_STATE, COFFEE_POPUP_UNDECIDED) == COFFEE_POPUP_UNDECIDED) {
+                armCoffeePopupLater()
+            }
+        }
+        dialog.show()
+        dialog.window?.apply {
+            mirrorDialog(dialog)
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.62f)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+        }
+    }
+
+    /** «بعداً» and the ✕: same behavior — dismiss and re-arm for 7 days out. */
+    private fun dismissCoffeeAsLater(dialog: Dialog) {
+        armCoffeePopupLater()
+        dialog.dismiss()
+    }
+
+    private fun armCoffeePopupLater() {
+        preferences().edit()
+            .putInt(COFFEE_POPUP_STATE, COFFEE_POPUP_LATER)
+            .putLong(COFFEE_POPUP_DUE_AT, System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000)
+            .apply()
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 3.4.60: the DNS introduction popup.
+    //
+    // Shown once per install — the first time the DNS page is opened — and
+    // never again after «خواندم و متوجه شدم». The flag simply not existing is
+    // what makes an upgrading device and a fresh install behave the same, so
+    // there is nothing to migrate and nothing to seed.
+    //
+    // Persian and right-to-left in EVERY app language, by contract: the copy
+    // below is a literal, not a Strings table entry, so no locale can
+    // translate it and no translation row can drift. Every view that carries
+    // text says RTL out loud rather than inheriting it, because the app's own
+    // LTR/English direction must not leak into this dialog.
+    // ─────────────────────────────────────────────────────────────────
+    private fun maybeShowDnsIntroPopup() {
+        if (preferences().getBoolean(DNS_INTRO_POPUP_SEEN, false)) return
+        showDnsIntroPopup()
+    }
+
+    private fun showDnsIntroPopup() {
+        val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        dialog.setCancelable(true)
+        dialog.setCanceledOnTouchOutside(false)
+
+        // The card: same family as the coffee popup — rounded 28dp on SURFACE,
+        // ✕ on its head, and pinned RTL no matter what the app language is.
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(10), dp(24), dp(24))
+            background = roundedBackground(SURFACE, 28, SURFACE)
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+
+        // The ✕ head row — same behavior as «بعدا می‌خوانم»: dismiss and do NOT
+        // set the flag, so the next visit to the DNS page shows it again.
+        val headRow = LinearLayout(this).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val closeX = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(MUTED)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(12), dp(12), dp(12), dp(4))
+        }
+        closeX.setOnClickListener { dialog.dismiss() }
+        headRow.addView(closeX)
+        card.addView(headRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        card.addView(label("📡 اتصال با DNS", 22f, INK, TypefaceStyle.MEDIUM).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+            textDirection = View.TEXT_DIRECTION_RTL
+        })
+
+        // The body, exactly as the author wrote it: the blank line between the
+        // two paragraphs is part of the copy, not spacing.
+        val body =
+            "دوستان،\n" +
+                "روش‌های اتصال مبتنی بر DNS که در این بخش فراهم شده‌اند، تنها برای زمانی هستند که اینترنت ملی می‌شود و دسترسی به اینترنت بین‌الملل قطع می‌گردد.🌐⛔\n" +
+                "\n" +
+                "در آن شرایط، از آنجا که همهٔ اتصالات بین‌الملل قطع است، اتصال تنها با کمک DNS امکان‌پذیر است؛ بنابراین سرعت آن‌ها قطعاً پایین است و نباید انتظار سرعت بالا داشته باشید. 🐢\n" +
+                "برای اتصال به یک کانفیگ نیاز دارید؛ یک کانفیگ اختصاصی MSN-GUARD در این بخش قرار داده شده است. ✅\n" +
+                "توجه داشته باشید که برای برقراری اتصال، ابتدا باید اسکن ریزالور انجام شود که زمان‌بر است؛ لطفاً چند دقیقه صبر کنید. ⏳\n" +
+                "برای سرعت بهتر، به‌جای VPN از قابلیت SOCKS استفاده کنید؛ کافی است در تنظیمات، نوع تونل را روی SOCKS بگذارید. ⚡\n"
+
+        val message = label(body, 13.5f, INK).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            typeface = faceFor("fa")
+            textDirection = View.TEXT_DIRECTION_RTL
+            gravity = Gravity.RIGHT
+        }
+        card.addView(message, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(10) })
+
+        // Two ring buttons in the Foxy action family, the exact colors the
+        // coffee popup already uses: the green of «یه قهوه مهمونم کن» for the
+        // acknowledgment, the red of «دیگه نشون نده» for «بعدا می‌خوانم».
+        val buttonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(0), dp(18), dp(0), dp(0))
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val okBtn = foxyActionButton("خواندم و متوجه شدم", true).apply {
+            setTextColor(foxyC(0xFF27C93F, 0xFF0A7340))
+            background = roundedBackground(Color.TRANSPARENT, 10, foxyC(0xFF27C93F, 0xFF17A05E), 2)
+        }
+        okBtn.setOnClickListener {
+            preferences().edit().putBoolean(DNS_INTRO_POPUP_SEEN, true).apply()
+            dialog.dismiss()
+        }
+        val laterBtn = foxyActionButton("بعدا می‌خوانم", true).apply {
+            setTextColor(foxyC(0xFFFF5F56, 0xFFDC2626))
+            background = roundedBackground(Color.TRANSPARENT, 10, foxyC(0xFFFF5F56, 0xFFDC2626), 2)
+        }
+        laterBtn.setOnClickListener { dialog.dismiss() }
+        // Child #1 sits at the START edge, which this RTL row puts on the
+        // right — «خواندم و متوجه شدم» first, then «بعدا می‌خوانم», exactly the
+        // order the specification names.
+        listOf(okBtn, laterBtn).forEachIndexed { i, btn ->
+            buttonsRow.addView(btn, LinearLayout.LayoutParams(
+                0, dp(44), if (i == 0) 1.15f else 1f,
+            ).apply { marginStart = if (i == 0) 0 else dp(8) })
+        }
+        card.addView(buttonsRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        // Long Persian copy → the card scrolls; same pattern as the coffee
+        // popup so a short screen never cuts a paragraph.
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        scroll.addView(card, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        dialog.setContentView(FrameLayout(this).apply {
+            setPadding(dp(16), 0, dp(16), dp(16))
+            addView(scroll, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        })
+        dialog.show()
+        dialog.window?.apply {
+            mirrorDialog(dialog)
+            // mirrorDialog follows the app language; this dialog is RTL even
+            // when the language is English, so the window is corrected here.
+            decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.62f)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setGravity(Gravity.BOTTOM)
         }
     }
@@ -5296,6 +11700,8 @@ class MainActivity : Activity() {
             // moment of the choice instead of letting the connect fail later.
             if (chosen == CoreConfig.TUNNEL_MODE_PROXY && selectedProtocol == Protocol.TOR) {
                 toastShort(Strings.t("Tor cannot run as a SOCKS proxy — pick another transport"))
+            } else if (chosen == CoreConfig.TUNNEL_MODE_PROXY && selectedProtocol == Protocol.LANTERN) {
+                toastShort(Strings.t("Lantern requires VPN mode — pick VPN to connect"))
             } else if (chosen == CoreConfig.TUNNEL_MODE_PROXY && selectedProtocol == Protocol.SHARD) {
                 // SHARD's refusal has a different cause — no byte counter in a proxy
                 // data path — but the same remedy, and it also has a better answer:
@@ -5366,7 +11772,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         val entry = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         entry.addView(field, LinearLayout.LayoutParams(0, dp(56), 1f))
         entry.addView(createSettingsButton(Strings.t("Apply")) {
@@ -5385,7 +11791,7 @@ class MainActivity : Activity() {
             ConnectionLog.record(Strings.tf("SOCKS port set to %s — applies on the next connect", typed))
             toastShort(Strings.tf("SOCKS port set to %s", typed))
             dialog.dismiss()
-        }, LinearLayout.LayoutParams(dp(112), dp(56)).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(dp(112), dp(56)).apply { marginStart = dp(10) })
         sheet.addView(entry, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
@@ -5519,7 +11925,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             setPadding(dp(18), 0, dp(18), 0)
-            background = roundedBackground(SURFACE_VARIANT, 16, SURFACE_VARIANT)
+            background = roundedBackground(SURFACE_VARIANT, 16, frameStroke(SURFACE_VARIANT))
         }
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5533,7 +11939,7 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(Strings.t("Numeric IPv4 or bracketed IPv6 address with port. Bypasses discovery."), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         sheet.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         buttons.addView(createSettingsButton(Strings.t("Clear")) {
@@ -5554,7 +11960,7 @@ class MainActivity : Activity() {
                             }.apply()
                             manualEndpointRow?.setValue(manualEndpoint() ?: Strings.t("Automatic"))
                             dialog.dismiss()
-                        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+                        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
                 sheet.addView(buttons, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(16) })
         dialog.setContentView(FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(16))
@@ -5588,7 +11994,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             setPadding(dp(18), 0, dp(18), 0)
-            background = roundedBackground(SURFACE_VARIANT, 16, SURFACE_VARIANT)
+            background = roundedBackground(SURFACE_VARIANT, 16, frameStroke(SURFACE_VARIANT))
         }
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5602,7 +12008,7 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(Strings.t("The second hop of a nested tunnel (WoW, Masque over Masque). Blank means the inner tunnel uses the same address as the outer one."), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         sheet.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         buttons.addView(createSettingsButton(Strings.t("Clear")) {
@@ -5623,7 +12029,7 @@ class MainActivity : Activity() {
             }.apply()
             innerEndpointRow?.setValue(manualInnerEndpoint() ?: Strings.t("Same as outer"))
             dialog.dismiss()
-        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(10) })
         sheet.addView(buttons, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(16) })
         dialog.setContentView(FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(16))
@@ -5658,7 +12064,7 @@ class MainActivity : Activity() {
         setSingleLine(!multiline)
         gravity = if (multiline) Gravity.TOP else Gravity.CENTER_VERTICAL
         setPadding(dp(18), if (multiline) dp(14) else 0, dp(18), if (multiline) dp(14) else 0)
-        background = roundedBackground(SURFACE_VARIANT, 16, SURFACE_VARIANT)
+        background = roundedBackground(SURFACE_VARIANT, 16, frameStroke(SURFACE_VARIANT))
     }
 
     private fun showTextSettingsSheet(
@@ -5681,7 +12087,7 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(subtitle, 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
         fields.forEach { (name, field) ->
             sheet.addView(label(name, 11f, MUTED).apply { letterSpacing = spacing(0.08f) }, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -5767,7 +12173,7 @@ class MainActivity : Activity() {
         label: (T) -> String,
         description: (T) -> String,
         onSelected: (T) -> Unit,
-    ) = showChoiceSheet(title, subtitle, options, selected, label, description, false, null, onSelected)
+    ) = showChoiceSheet(title, subtitle, options, selected, label, description, scrollable = false, refuse = null, onDismiss = null, onSelected = onSelected)
 
     /**
      * @param scrollable caps the option list at 55% of the screen and scrolls it.
@@ -5789,11 +12195,14 @@ class MainActivity : Activity() {
         description: (T) -> String,
         scrollable: Boolean,
         refuse: ((T) -> String?)? = null,
+        onDismiss: (() -> Unit)? = null,
+        onShown: ((Dialog) -> Unit)? = null,
         onSelected: (T) -> Unit,
     ) {
         // `after` is invoked by the caller's onSelected lambda; see chooseObfuscation
         // and friends, which pass a refresh for the row that opened the sheet.
         val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        if (onDismiss != null) dialog.setOnDismissListener { onDismiss() }
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(24), dp(24), dp(24))
@@ -5806,14 +12215,19 @@ class MainActivity : Activity() {
         })
         sheet.addView(label(subtitle, 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
         // Rows live in their own container so a long list can be wrapped in a
         // ScrollView without the header and subtitle scrolling away with it.
         val optionsHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val rows = mutableMapOf<T, SelectionOption>()
         options.forEachIndexed { index, item ->
-            val optionTitle = label(label(item), 16f, INK, TypefaceStyle.MEDIUM)
-            val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+            // RTL ROW RULE (3.4.25): the option TITLE pins to the START edge
+            // of the sheet row — right edge in Persian, left in English.
+            val optionTitle = label(label(item), 16f, INK, TypefaceStyle.MEDIUM).apply {
+                gravity = Gravity.START
+                textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
+            }
+            val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
             val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 orientation = LinearLayout.HORIZONTAL
@@ -5826,7 +12240,10 @@ class MainActivity : Activity() {
                 // (the language picker showed its own name twice); skip it.
                 val desc = description(item)
                 if (desc.isNotBlank()) {
-                    labels.addView(label(desc, 13f, MUTED), LinearLayout.LayoutParams(
+                    labels.addView(label(desc, 13f, MUTED).apply {
+                        gravity = Gravity.START
+                        textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
+                    }, LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     ).apply { topMargin = dp(2) })
                 }
@@ -5834,7 +12251,7 @@ class MainActivity : Activity() {
                 addView(indicator, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { leftMargin = dp(12) })
+                ).apply { marginStart = dp(12) })
                 setOnClickListener {
                     // Refusal comes first, and nothing moves if it fires: the
                     // marker, the callback and the stored preference all stay on
@@ -5886,6 +12303,7 @@ class MainActivity : Activity() {
             addView(sheet)
         })
         dialog.show()
+        onShown?.invoke(dialog)
         dialog.window?.apply {
             mirrorDialog(dialog)
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -6157,7 +12575,7 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t("Traffic carried by MSN-GUARD. Per-app attribution is not available from encrypted tunnel counters."), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(4); bottomMargin = dp(24) })
+        ).apply { marginStart = dp(4); bottomMargin = dp(24) })
         trafficSpeedValue = addTrafficMetric(content, Strings.t("LIVE SPEED"))
         trafficSessionValue = addTrafficMetric(content, Strings.t("THIS SESSION"))
         scroll.addView(content)
@@ -6185,7 +12603,7 @@ class MainActivity : Activity() {
                 resources.displayMetrics.density,
                 SURFACE_VARIANT,
                 18,
-                stroke = DIVIDER,
+                stroke = frameStroke(DIVIDER),
             )
             addView(OrbitSectionHeader(this@MainActivity, palette, title))
             addView(value, LinearLayout.LayoutParams(
@@ -6231,7 +12649,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(4); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(4); bottomMargin = dp(20) })
 
         // The field is kept here so the Save button below can read what the
         // user actually typed. saveDnsLists() reads from SharedPreferences, and
@@ -6322,7 +12740,7 @@ class MainActivity : Activity() {
             14f, MUTED,
         ), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(4); topMargin = dp(6); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(4); topMargin = dp(6); bottomMargin = dp(20) })
 
         DONATE_ADDRESSES.forEach { (chain, address) ->
             content.addView(donateCard(chain, address), LinearLayout.LayoutParams(
@@ -6346,6 +12764,83 @@ class MainActivity : Activity() {
 
     private fun closeDonateScreen() {
         donatePage?.let { animatePageClose(it) { donatePage = null } }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Buy-a-coffee screen (MSN 3.4.19). Shaped like the Foxy page: a full-page
+    // FrameLayout over pageHost, sculpted card, its own back handling. Both the
+    // title and every Persian line stay literal — they must read Persian in all
+    // four app languages, so they are never routed through Strings.t.
+    // ─────────────────────────────────────────────────────────────────
+    private fun openCoffeeScreen() {
+        coffeePage?.let(pageHost::removeView)
+        val page = FrameLayout(this).apply { setBackgroundColor(CANVAS); isClickable = true }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(24))
+        }
+        content.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(createHeaderBackButton { closeCoffeeScreen() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        })
+        content.addView(label("یک فنجان قهوه ☕", 22f, INK, TypefaceStyle.MEDIUM).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), dp(6), dp(4), dp(0))
+        })
+
+        val coffeeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+        }
+
+        // The message, always Persian, exactly as the user wrote it.
+        coffeeCard.addView(label(
+            "برنامه MSN-GUARD همیشه رایگانه، و رایگان می‌مونه. اگه یه جایی به کارت اومد، یه قهوه مهمونم کن ☕",
+            14f, INK,
+        ), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(6) })
+
+        // The accept button — Persian literal, never translated. The blue ring
+        // shape comes from the app's own roundedBackground stroke (the same
+        // helper every Foxy button uses), sized like the Foxy Status action
+        // button (44dp, radius 10).
+        val coffeeBtn = foxyActionButton("باشه مهمونت میکنم", true).apply {
+            setTextColor(palette.neonBlue)
+            background = roundedBackground(Color.TRANSPARENT, 10, palette.neonBlue, 2)
+        }
+        coffeeBtn.setOnClickListener { openCoffeeLink() }
+        coffeeCard.addView(coffeeBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(44),
+        ).apply { topMargin = dp(16) })
+
+        content.addView(coffeeCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(14) })
+
+        scroll.addView(content, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        page.addView(scroll, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        page.setOnApplyWindowInsetsListener { _, insets ->
+            content.setPadding(dp(24), insets.systemWindowInsetTop + dp(16), dp(24), insets.systemWindowInsetBottom + dp(24)); insets
+        }
+        coffeePage = page
+        pageHost.addView(page)
+        page.requestApplyInsets()
+        animatePageOpen(page)
+    }
+
+    private fun openCoffeeLink() {
+        openLink("https://daramet.com/MSN.GUARD")
+    }
+
+    private fun closeCoffeeScreen() {
+        coffeePage?.let { animatePageClose(it) { coffeePage = null } }
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -6381,7 +12876,7 @@ class MainActivity : Activity() {
             Strings.t("Applies on the next connect — per transport, 68–1500. Empty returns the default."),
             14f, MUTED,
         ), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            leftMargin = dp(4); topMargin = dp(4); bottomMargin = dp(10)
+            marginStart = dp(4); topMargin = dp(4); bottomMargin = dp(10)
         })
 
         // Master switch between the description and the methods list. ON:
@@ -6506,10 +13001,15 @@ class MainActivity : Activity() {
             chipViews.add(chip)
             chipProtos.add(proto)
             rail.addView(chip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (rail.indexOfChild(chip) > 0) leftMargin = dp(6)
+                if (rail.indexOfChild(chip) > 0) marginStart = dp(6)
             })
         }
         content.addView(rail, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10); bottomMargin = dp(14) })
+        // 3.4.67: the MASQUE SNI box lives on the two MASQUE rails only. It is
+        // declared here, above refreshRail, because a local function may not
+        // reference one declared below it — and the rail's repaint is the single
+        // place that knows which transport is on screen.
+        var masqueSniBox: LinearLayout? = null
         fun refreshRail() {
             for (i in chipViews.indices) {
                 val proto = chipProtos[i]
@@ -6523,6 +13023,11 @@ class MainActivity : Activity() {
                     chip.setTextColor(MUTED)
                 }
             }
+            // The row shows on every rail now: the name only reaches the two
+            // rails that run this TLS handshake, but hiding it on WoW and
+            // WireGuard made a stored setting look like it had vanished.
+            // 3.4.68: no rail condition — the row is always there.
+            masqueSniBox?.visibility = View.VISIBLE
         }
         refreshRail()
 
@@ -6632,7 +13137,7 @@ class MainActivity : Activity() {
                 refreshExitBox()
             }
         }
-        exitToggleRow.addView(exitDirectBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        exitToggleRow.addView(exitDirectBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         exitToggleRow.addView(exitNodeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         exitBox.addView(exitToggleRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         fun chainButton(title: String, description: String, reverse: Boolean): TextView = TextView(this).apply {
@@ -6653,11 +13158,11 @@ class MainActivity : Activity() {
         }
         v2rayOverWarpBtn = chainButton("V2ray Over Warp", "Connection to V2ray through Warp", false)
         warpOverV2rayBtn = chainButton("Warp Over V2ray", "Connection to Warp through V2ray with Cloudflare IP", true)
-        chainModesRow.addView(v2rayOverWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        chainModesRow.addView(v2rayOverWarpBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         chainModesRow.addView(warpOverV2rayBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         exitBox.addView(chainModesRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
         val exitRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        exitRow.addView(exitField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+        exitRow.addView(exitField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
         val localApplyBtn = createSettingsButton(Strings.t("Save"), backgroundOverride = primary, textColorOverride = primaryContainer) {
             val raw = exitField.text.toString().trim()
             if (raw.isEmpty()) { exitField.error = Strings.t("Paste a config first"); return@createSettingsButton }
@@ -6691,6 +13196,101 @@ class MainActivity : Activity() {
         content.addView(exitBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
         refreshExitBox()
 
+        // ── Box 1a: Preferred exit country (Phase 1). Restores the chooser the
+        // retired AI MODE chip used to be, but transport-wide (MASQUE / WireGuard
+        // / WoW / MiM). Writes the global EXIT_COUNTRY_PREF that the chase in
+        // MsnGuardVpnService reads. Cloudflare is anycast: picking a country is a
+        // best-effort steer (seed walk + rotation); a country preference in a
+        // chain belongs to its final hop and works only when that transport
+        // exposes country selection (for example Psiphon or Tor). An arbitrary
+        // custom exit does not imply any country guarantee. One value for all
+        // WARP transports.
+        val countryBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, warpC(SURFACE_VARIANT.toLong(), 0xFFFFFFFF), 18, stroke = warpC(DIVIDER.toLong(), 0xFFD5DDE3))
+        }
+        countryBox.addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFF5F56.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFFBD2E.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFF27C93F.toInt()) })
+            })
+            addView(label("\u25B8 " + Strings.t("Exit country"), 11f, primary, TypefaceStyle.MEDIUM).apply { setPadding(dp(10), 0, 0, 0); letterSpacing = 0.06f })
+        })
+        countryBox.addView(label(Strings.t("WARP country steering is best-effort because Cloudflare uses anycast. For Psiphon or Tor chains, choose the exit country in that transport's settings. A custom exit can target a country only when its provider supports it."), 11.5f, MUTED), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8); bottomMargin = dp(12) })
+        // Realistically reachable WARP/Masque exits (Cloudflare anycast):
+        // the big EU/US colos the app's own code and policy reference
+        // (FRA/AMS/LHR/IAD + a few). JP/SG are NOT included — from an RU/CIS
+        // source the anycast rarely lands there and the policy has no seed,
+        // so offering them would mislead. Keep this list honest: a country
+        // only belongs here if the gateway rotation can actually land it.
+        val countryChips = listOf("auto", "GB", "US", "DE", "NL", "FR", "SE", "IT")
+        val countryChipViews = mutableListOf<TextView>()
+        var exitCountrySel: String =
+            preferences().getString(MsnGuardVpnService.EXIT_COUNTRY_PREF, MsnGuardVpnService.EXIT_COUNTRY_AUTO)
+                ?.trim()?.uppercase(Locale.US) ?: MsnGuardVpnService.EXIT_COUNTRY_AUTO
+        if (exitCountrySel !in countryChips) exitCountrySel = MsnGuardVpnService.EXIT_COUNTRY_AUTO
+        fun refreshCountryRow() {
+            for (chip in countryChipViews) {
+                val code = chip.tag as String
+                val sel = code == exitCountrySel
+                chip.background = if (sel)
+                    roundedBackground(selectedSurface, 12, palette.violet)
+                else roundedBackground(SURFACE, 12, DIVIDER)
+                chip.setTextColor(if (sel) palette.violet else MUTED)
+            }
+        }
+        for (code in countryChips) {
+            val chip = TextView(this).apply {
+                tag = code
+                text = if (code == "auto") Strings.t("Auto") else code
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                typeface = Typefaces.medium(this@MainActivity)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (TunnelStatus.isActive()) { toastShort(Strings.t("Disconnect first to change")); return@setOnClickListener }
+                    if (code == exitCountrySel) return@setOnClickListener
+                    exitCountrySel = code
+                    val editor = preferences().edit()
+                    if (code == MsnGuardVpnService.EXIT_COUNTRY_AUTO) editor.remove(MsnGuardVpnService.EXIT_COUNTRY_PREF)
+                    else editor.putString(MsnGuardVpnService.EXIT_COUNTRY_PREF, code)
+                    editor.commit()
+                    // Freshen the policy seeds for the chosen country before the
+                    // next connect: the chase's reliability for a named exit comes
+                    // from RemotePolicy.exitEndpointsFor(country, transport), so a
+                    // targeted refresh right after the pick means the first
+                    // connect after the change can already use the author's newest
+                    // documented gateway for this country. Skipped for "auto"
+                    // (no chase, no need).
+                    if (code != MsnGuardVpnService.EXIT_COUNTRY_AUTO)
+                        RemotePolicy.refreshIfDue(this@MainActivity, force = true)
+                    requestFreshScanAfterExitSwitch(if (code == "auto") "Exit country Auto" else "Exit country $code")
+                    ConnectionLog.record("Warp Setting: exit country \u2192 ${if (code == "auto") "Auto" else code}")
+                    refreshCountryRow()
+                    toastShort(Strings.t("Exit country") + ": " + if (code == "auto") Strings.t("Auto") else code)
+                }
+            }
+            countryChipViews.add(chip)
+        }
+        val countryWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var cRow: LinearLayout? = null
+        for ((idx, chip) in countryChipViews.withIndex()) {
+            if (idx % 5 == 0) {
+                cRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                countryWrap.addView(cRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+            }
+            cRow!!.addView(chip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (chip.parent != null && (chip.parent as LinearLayout).indexOfChild(chip) > 0) leftMargin = dp(6) })
+        }
+        countryBox.addView(countryWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        content.addView(countryBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        refreshCountryRow()
+
+
         // ── Box 1b: Endpoint Scanner — Warp Setting only (isolated, reversible)
         // A standalone selector that decides which CIDRs the engine samples.
         // Normal = engine defaults + Scan Mode's IP Version (v4/v6/both).
@@ -6704,7 +13304,7 @@ class MainActivity : Activity() {
         val scannerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = DIVIDER)
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
         }
         scannerBox.addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             addView(LinearLayout(this@MainActivity).apply {
@@ -6764,19 +13364,301 @@ class MainActivity : Activity() {
             }
         }
         val scannerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        scannerRow.addView(scannerNormalBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        scannerRow.addView(scannerPtechV4Btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        scannerRow.addView(scannerNormalBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        scannerRow.addView(scannerPtechV4Btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         scannerRow.addView(scannerPtechV6Btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         scannerBox.addView(scannerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
         scannerBox.addView(label(Strings.t("Revert: switch back to Normal — no CIDR override is sent, the engine scans its own prefixes + Scan Mode IP version."), 10f, MUTED))
         content.addView(scannerBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
         refreshScannerRow()
 
+        // ── Box 1c: MASQUE SNI — Warp Setting only (3.4.67)
+        // Which TLS name the MASQUE ClientHello carries. The engine reads it from
+        // AETHER_MASQUE_SNI on every connect (CoreConfig.env), so picking here IS
+        // the mechanism: no engine change, no restart, no extra transport.
+        //
+        // MASQUE SNI — one compact row, and one sheet for the whole list.
+        //
+        // 3.4.68: thirty names never fit as wrapping pills, so the box is now a
+        // single row shaped like the DNS Query Size row — a non-focusable field
+        // showing the live name, a chevron, the whole row opening the sheet —
+        // and the list lives in the same kind of sheet Query Size opens: radio
+        // rows, the stored name already ticked, and nothing written until OK.
+        // Cancel is only a close, and an invalid Custom keeps the sheet open and
+        // says why instead of saving something else.
+        //
+        // The row shows on every rail. The name only reaches the MASQUE carries
+        // (masque, mim, gool-over-MASQUE) and WireGuard/WoW ignore it — hiding
+        // the row on those rails made the setting look like it had vanished.
+        var masqueSniSelected = CoreConfig.masqueSni(this@MainActivity)
+        var masqueSniTesting = false
+        val masqueSniField = settingsField(value = masqueSniSelected, hintText = "example.com").apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isCursorVisible = false
+            isLongClickable = false
+        }
+        val masqueSniCurrentLine = label("", 11.5f, MUTED)
+        fun paintMasqueSniRow() {
+            masqueSniField.setText(masqueSniSelected)
+            masqueSniCurrentLine.text = Strings.t("Current") + ": " + masqueSniSelected
+        }
+        fun storeMasqueSni(name: String) {
+            preferences().edit().putString(CoreConfig.MASQUE_SNI_PREF, name).commit()
+            masqueSniSelected = name
+            ConnectionLog.record("Warp Setting: MASQUE SNI \u2192 $name")
+            paintMasqueSniRow()
+        }
+        /** The platform's own ripple, so a tappable row looks tappable. */
+        fun rippleRow(view: View) {
+            val out = android.util.TypedValue()
+            view.context.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+            view.setBackgroundResource(out.resourceId)
+        }
+        /**
+         * The picker sheet: every preset as a radio row with its own Test, plus
+         * Custom at the bottom of the same list.
+         *
+         * Same shape as [querySizePicker] on the SlipNet page, for the same
+         * reason: one sheet, the stored value ticked on open, and a write only
+         * on OK — so Cancel cannot change anything and a bad Custom value has
+         * somewhere to explain itself.
+         */
+        fun showMasqueSniSheet() {
+            val presets = CoreConfig.MASQUE_SNI_PRESETS
+            val customIndex = presets.size
+            val radios = ArrayList<android.widget.RadioButton>()
+            // A stored name that is not on the list opens as Custom, carrying
+            // the value, exactly the way an off-preset query size does.
+            var chosen = presets.indexOf(masqueSniSelected).let { if (it < 0) customIndex else it }
+
+            val sheet = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(2), dp(20), 0)
+            }
+            sheet.addView(label(
+                Strings.t("The TLS name MASQUE sends in its ClientHello. Filtering blocks some of them — test one before you connect."),
+                12f, MUTED, TypefaceStyle.REGULAR,
+            ).apply { setPadding(0, 0, 0, dp(6)) })
+
+            val customEdit = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                setSingleLine(true)
+                textSize = 14f
+                setTextColor(INK)
+                hint = "example.com"
+                setHintTextColor(MUTED)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedBackground(SURFACE_VARIANT, 8, DIVIDER)
+                if (chosen == customIndex) setText(masqueSniSelected)
+            }
+            val customError = label("", 12f, 0xFFFF5F56.toInt(), TypefaceStyle.REGULAR).apply {
+                visibility = View.GONE
+                setPadding(0, dp(2), 0, 0)
+            }
+            fun paint() {
+                radios.forEachIndexed { i, radio -> radio.isChecked = i == chosen }
+                // Only the Custom row unlocks its field.
+                customEdit.isEnabled = chosen == customIndex
+                customEdit.alpha = if (customEdit.isEnabled) 1f else 0.45f
+            }
+
+            val sniRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            fun addRow(index: Int, name: String, control: View?, withTest: Boolean) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    setPadding(dp(2), dp(7), dp(2), dp(7))
+                }
+                rippleRow(row)
+                row.addView(android.widget.RadioButton(this).apply {
+                    isClickable = false
+                    isFocusable = false
+                }.also { radios.add(it) })
+                val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                column.addView(label(name, 14f, INK, TypefaceStyle.REGULAR))
+                if (control != null) column.addView(control)
+                row.addView(column, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (withTest) {
+                    // The verdict belongs to the row it was taken on: it stays
+                    // until that name's next test, and a test on another name
+                    // never clears it.
+                    val verdict = label("", 11f, MUTED).apply { gravity = Gravity.CENTER }
+                    row.addView(verdict, LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.WRAP_CONTENT))
+                    // 3.4.70: "no gateway" is a state of its own and says nothing
+                    // about this name, so it must never look like a block. The row
+                    // says why, in words, under the name.
+                    val gatewayNote = label(
+                        Strings.t("Gateway did not answer"), 11f, MUTED, TypefaceStyle.REGULAR,
+                    ).apply { visibility = View.GONE }
+                    column.addView(gatewayNote)
+                    row.addView(label(Strings.t("Test"), 9.5f, MUTED, TypefaceStyle.MEDIUM).apply {
+                        setPadding(dp(7), dp(3), dp(7), dp(3))
+                        background = roundedBackground(SURFACE_VARIANT, 9, DIVIDER)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            // A check is allowed while connected: the app is kept
+                            // out of its own TUN in all three split-tunnel modes
+                            // (applySplitTunneling), so even a full masque-h2
+                            // check leaves over the carrier's own link and
+                            // measures the filter, not the tunnel. The engine
+                            // takes the name inside the job, so the running
+                            // session keeps its own and is never restarted.
+                            if (masqueSniTesting) return@setOnClickListener
+                            masqueSniTesting = true
+                            verdict.setTextColor(MUTED)
+                            verdict.text = "\u2026"
+                            gatewayNote.visibility = View.GONE
+                            Thread {
+                                // The same WARP identity the service hands the
+                                // engine as AETHER_CONFIG (CoreConfig.env): the
+                                // core derives aether-masque.toml from it.
+                                //
+                                // 3.4.70: the whole ring, not the last gateway —
+                                // see MasqueSniProbe. Worst case is the candidate
+                                // plus the control over the ring, so this stays on
+                                // a worker thread and the sheet never waits.
+                                val report = MasqueSniProbe.check(
+                                    filesDir,
+                                    name,
+                                    File(filesDir, "aether.toml"),
+                                )
+                                val words = when (report.verdict) {
+                                    MasqueSniProbe.Verdict.HEALTHY -> "healthy"
+                                    MasqueSniProbe.Verdict.BLOCKED -> "blocked"
+                                    MasqueSniProbe.Verdict.NO_GATEWAY -> "no gateway"
+                                }
+                                ConnectionLog.record(
+                                    "MASQUE SNI: $name " + words +
+                                        " (${report.millis} ms) — " + MasqueSniProbe.detail(report)
+                                )
+                                runOnUiThread {
+                                    masqueSniTesting = false
+                                    when (report.verdict) {
+                                        MasqueSniProbe.Verdict.HEALTHY -> {
+                                            verdict.text = "\u2713"
+                                            verdict.setTextColor(connected)
+                                        }
+                                        MasqueSniProbe.Verdict.BLOCKED -> {
+                                            verdict.text = "\u2717"
+                                            verdict.setTextColor(0xFFFF5F56.toInt())
+                                        }
+                                        MasqueSniProbe.Verdict.NO_GATEWAY -> {
+                                            // Not red: nothing was learned about
+                                            // this name, only that the ring is gone.
+                                            verdict.text = "?"
+                                            verdict.setTextColor(MUTED)
+                                            gatewayNote.visibility = View.VISIBLE
+                                        }
+                                    }
+                                }
+                            }.start()
+                        }
+                    }, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(6) })
+                }
+                row.setOnClickListener {
+                    chosen = index
+                    customError.visibility = View.GONE
+                    paint()
+                }
+                sniRows.addView(row)
+            }
+            // 3.4.86: no Test button, verdict and gateway note on any preset row.
+            // The probe is not removed — only the way in from this dialog, so the
+            // rows are now name + radio exactly like the Custom row below.
+            presets.forEachIndexed { i, preset -> addRow(i, preset, null, false) }
+            addRow(customIndex, Strings.t("Custom SNI"), customEdit, false)
+            // The list scrolls; the sheet is not full screen, so all thirty names
+            // are reachable without hiding the buttons under a finger.
+            val sniScroll = ScrollView(this).apply { addView(sniRows) }
+            sheet.addView(sniScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)))
+            sheet.addView(customError)
+            paint()
+
+            val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                .setTitle(Strings.t("MASQUE SNI"))
+                .setView(sheet)
+                .setNegativeButton(Strings.t("Cancel"), null)
+                .setPositiveButton(Strings.t("OK"), null)
+                .create()
+            dialog.setOnShowListener {
+                // Installed after show(), so this replaces the dismiss-first
+                // listener: that is what lets an invalid Custom keep the sheet
+                // open and explain itself.
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val picked = if (chosen == customIndex) {
+                        CoreConfig.masqueSniOf(customEdit.text?.toString().orEmpty()).also {
+                            if (it == null) {
+                                customError.text = Strings.t("Invalid domain name")
+                                customError.visibility = View.VISIBLE
+                            }
+                        }
+                    } else presets[chosen]
+                    if (picked != null) {
+                        storeMasqueSni(picked)
+                        dialog.dismiss()
+                    }
+                }
+                dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                    // Nothing was written before OK, so Cancel is only a close.
+                    dialog.dismiss()
+                }
+            }
+            dialog.show()
+            // Plain views do not inherit the activity's direction: on a phone
+            // whose system locale is not Persian this sheet opened LTR.
+            mirrorDialog(dialog)
+        }
+
+        val masqueSniRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            addView(masqueSniField, LinearLayout.LayoutParams(0, dp(46), 1f))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_chevron_right)
+                imageTintList = android.content.res.ColorStateList.valueOf(MUTED)
+                scaleType = ImageView.ScaleType.CENTER
+            }, LinearLayout.LayoutParams(dp(40), dp(46)))
+            setOnClickListener { showMasqueSniSheet() }
+        }
+        masqueSniField.setOnClickListener { showMasqueSniSheet() }
+
+        val sniBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
+        }
+        sniBox.addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFF5F56.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFF27C93F.toInt()); setPadding(0, 0, dp(4), 0) })
+                addView(TextView(this@MainActivity).apply { text = "\u25CF"; textSize = 7f; setTextColor(0xFFFFBD2E.toInt()) })
+            })
+            addView(label("\u25B8 " + Strings.t("MASQUE SNI"), 11f, primary, TypefaceStyle.MEDIUM).apply { setPadding(dp(10), 0, 0, 0); letterSpacing = 0.06f })
+        })
+        sniBox.addView(masqueSniRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        sniBox.addView(masqueSniCurrentLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+        paintMasqueSniRow()
+        content.addView(sniBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        masqueSniBox = sniBox
+        sniBox.visibility = View.VISIBLE
+
+
         // ── Box 2: Identity Vault — 2x2 grid + method row + START + terminal
         val vaultBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = DIVIDER)
+            background = Sculpt.sculptedBackground(resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
         }
         val vaultHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         vaultHeader.addView(LinearLayout(this@MainActivity).apply {
@@ -6821,7 +13703,7 @@ class MainActivity : Activity() {
             card.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             card.addView(sub, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             vaultCards.add(card); vaultCardProtos.add(proto)
-            rowLinear!!.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (idx % 2 == 1) leftMargin = dp(10) })
+            rowLinear!!.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (idx % 2 == 1) marginStart = dp(10) })
         }
         fun refreshVaultCards() {
             for (i in vaultCards.indices) {
@@ -6905,9 +13787,9 @@ class MainActivity : Activity() {
             typeface = Typefaces.medium(this@MainActivity); isClickable = true; isFocusable = true
             setOnClickListener { vaultMethod = "plain"; refreshMethodRow() }
         }
-        methodRow.addView(relayBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        methodRow.addView(echBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        methodRow.addView(shardBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        methodRow.addView(relayBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        methodRow.addView(echBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        methodRow.addView(shardBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         methodRow.addView(plainBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         vaultBox.addView(methodRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) })
         refreshMethodRow()
@@ -7040,10 +13922,10 @@ class MainActivity : Activity() {
         val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         val sheet = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(24), dp(24), dp(24)); background = roundedBackground(SURFACE, 28, SURFACE) }
         sheet.addView(LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; addView(createHeaderBackButton { dialog.dismiss() }, LinearLayout.LayoutParams(dp(48), dp(48))); addView(label(Strings.t("Custom exit"), 18f, INK, TypefaceStyle.MEDIUM)) })
-        sheet.addView(label(Strings.t("Paste a VLESS URL or outbound JSON. Masque scan will be chained through it; other transports ignore it."), 13f, MUTED), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(14) })
+        sheet.addView(label(Strings.t("Paste a VLESS URL or outbound JSON. Masque scan will be chained through it; other transports ignore it."), 13f, MUTED), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(14) })
         sheet.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val actions = LinearLayout(this).apply { gravity = Gravity.END; orientation = LinearLayout.HORIZONTAL }
-        actions.addView(createSettingsButton(Strings.t("Clear")) { run { val (mk, ck) = CoreConfig.warpKeys(transport); val _tag = when(transport){ CoreConfig.WarpTransport.MASQUE->"Masque"; CoreConfig.WarpTransport.WIREGUARD->"WireGuard"; else->"WoW" }; preferences().edit().remove(ck).putString(mk, CoreConfig.WARP_EXIT_MODE_FREEDOM).commit(); requestFreshScanAfterExitSwitch(_tag + " Direct") }; ConnectionLog.record("Warp Setting: cleared, back to Freedom"); dialog.dismiss(); warpSettingPage?.let { pageHost.removeView(it); warpSettingPage = null }; openWarpSettingScreen() }, LinearLayout.LayoutParams(dp(90), dp(46)).apply { rightMargin = dp(8) })
+        actions.addView(createSettingsButton(Strings.t("Clear")) { run { val (mk, ck) = CoreConfig.warpKeys(transport); val _tag = when(transport){ CoreConfig.WarpTransport.MASQUE->"Masque"; CoreConfig.WarpTransport.WIREGUARD->"WireGuard"; else->"WoW" }; preferences().edit().remove(ck).putString(mk, CoreConfig.WARP_EXIT_MODE_FREEDOM).commit(); requestFreshScanAfterExitSwitch(_tag + " Direct") }; ConnectionLog.record("Warp Setting: cleared, back to Freedom"); dialog.dismiss(); warpSettingPage?.let { pageHost.removeView(it); warpSettingPage = null }; openWarpSettingScreen() }, LinearLayout.LayoutParams(dp(90), dp(46)).apply { marginEnd = dp(8) })
         actions.addView(createSettingsButton(Strings.t("Save")) { val raw = field.text.toString().trim(); if (raw.isEmpty()) { field.error = Strings.t("Paste a config first"); return@createSettingsButton }; run { val (mk, ck) = CoreConfig.warpKeys(transport); val _tag = when(transport){ CoreConfig.WarpTransport.MASQUE->"Masque"; CoreConfig.WarpTransport.WIREGUARD->"WireGuard"; else->"WoW" }; preferences().edit().putString(ck, raw).putString(mk, CoreConfig.WARP_EXIT_MODE_CUSTOM).commit(); requestFreshScanAfterExitSwitch(_tag + " Exit-Node") }; ConnectionLog.record("Warp Setting: custom exit saved (" + raw.take(48) + ")"); toastShort(Strings.t("Warp exit saved")); dialog.dismiss(); warpSettingPage?.let { pageHost.removeView(it); warpSettingPage = null }; openWarpSettingScreen() })
         sheet.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
         dialog.setContentView(FrameLayout(this).apply { addView(sheet); setPadding(dp(16), 0, dp(16), dp(16)) })
@@ -7077,7 +13959,7 @@ class MainActivity : Activity() {
         sheet.addView(label(
             Strings.t("Empty restores the default. Applies on the next connect."),
             14f, MUTED,
-        ), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
+        ), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(16) })
 
         // The scanner button sits between the hint and the field so it reads as
         // part of "how do I fill this in" rather than as a footer action.
@@ -7157,7 +14039,7 @@ class MainActivity : Activity() {
             dialog.dismiss()
             mtuPage?.let { pageHost.removeView(it); mtuPage = null }
             openMtuScreen()
-        }, LinearLayout.LayoutParams(dp(110), dp(56)).apply { leftMargin = dp(10) })
+        }, LinearLayout.LayoutParams(dp(110), dp(56)).apply { marginStart = dp(10) })
         sheet.addView(entry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         dialog.setContentView(FrameLayout(this).apply {
             setPadding(dp(16), 0, dp(16), dp(16))
@@ -7188,7 +14070,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(15), dp(18), dp(15))
             background = Sculpt.sculptedBackground(
-                resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = DIVIDER)
+                resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
         }.apply {
             addView(OrbitSectionHeader(this@MainActivity, palette, Strings.t(chain)))
             addView(label(address, 13.5f, INK).apply {
@@ -7241,7 +14123,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(15), dp(18), dp(15))
             background = Sculpt.sculptedBackground(
-                resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = DIVIDER)
+                resources.displayMetrics.density, SURFACE_VARIANT, 18, stroke = frameStroke(DIVIDER))
         }
         card.addView(OrbitSectionHeader(this, palette, title))
         card.addView(label(description, 13f, MUTED), LinearLayout.LayoutParams(
@@ -7570,7 +14452,7 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t("Choose which apps use MSN-GUARD. Changes apply next connection."), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-8); bottomMargin = dp(20) })
+        ).apply { marginStart = dp(48); topMargin = dp(-8); bottomMargin = dp(20) })
         content.addView(label(Strings.t("MODE"), 12f, MUTED).apply { letterSpacing = spacing(0.1f) })
         val modeOptions = mutableMapOf<SplitTunnelSettings.Mode, SelectionOption>()
         SplitTunnelSettings.Mode.entries.forEachIndexed { index, mode ->
@@ -7596,8 +14478,8 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ).apply {
-            leftMargin = dp(24)
-            rightMargin = dp(24)
+            marginStart = dp(24)
+            marginEnd = dp(24)
             topMargin = dp(16)
             bottomMargin = dp(16)
         })
@@ -7641,7 +14523,7 @@ class MainActivity : Activity() {
         content.addView(label(Strings.t(if (mode == SplitTunnelSettings.Mode.INCLUDE) "Select apps to include" else "Select apps to exclude"), 14f, MUTED), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(48); topMargin = dp(-8); bottomMargin = dp(16) })
+        ).apply { marginStart = dp(48); topMargin = dp(-8); bottomMargin = dp(16) })
 
         val searchField = EditText(this).apply {
             hint = Strings.t("Search apps…")
@@ -7661,7 +14543,7 @@ class MainActivity : Activity() {
         content.addView(searchField, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(16); leftMargin = dp(4); rightMargin = dp(4) })
+        ).apply { bottomMargin = dp(16); marginStart = dp(4); marginEnd = dp(4) })
 
         val progressBar = ProgressBar(this).apply {
             isIndeterminate = true
@@ -7722,8 +14604,8 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ).apply {
-            leftMargin = dp(24)
-            rightMargin = dp(24)
+            marginStart = dp(24)
+            marginEnd = dp(24)
             topMargin = dp(16)
             bottomMargin = dp(16)
         })
@@ -7864,8 +14746,8 @@ class MainActivity : Activity() {
         selected: SplitTunnelSettings.Mode,
         onSelect: (SplitTunnelSettings.Mode) -> Unit,
     ): SelectionOption {
-        val title = label(mode.label, 16f, INK, TypefaceStyle.MEDIUM)
-        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = spacing(0.08f) }
+        val title = label(mode.localizedLabel, 16f, INK, TypefaceStyle.MEDIUM)
+        val indicator = label(Strings.t("SELECTED"), 11f, PRIMARY_TEXT, TypefaceStyle.MEDIUM).apply { letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.08f) }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), 0, dp(18), 0)
@@ -7955,8 +14837,10 @@ class MainActivity : Activity() {
             splitTunnelAppsPage != null -> closeSplitTunnelAppsScreen()
             splitTunnelPage != null -> closeSplitTunnelScreen()
             trafficMonitorPage != null -> closeTrafficMonitorScreen()
+            masterDnsEditorPage != null -> closeMasterDnsEditor()
             dnsPage != null -> closeDnsScreen()
             donatePage != null -> closeDonateScreen()
+            coffeePage != null -> closeCoffeeScreen()
             tunnelControlsPage != null -> closeTunnelControlsScreen()
             warpSettingPage != null -> closeWarpSettingScreen()
             foxySettingPage != null -> closeFoxySettingScreen()
@@ -7973,7 +14857,12 @@ class MainActivity : Activity() {
     private fun updateConnectionMode(protocol: Protocol) {
         if (selectedProtocol == protocol) return
         selectedProtocol = protocol
-        preferences().edit().putString(DEFAULT_PROTOCOL, protocol.coreName).apply()
+        // Remember the last MAIN pick separately from the active transport. The
+        // DNS page writes MASTERDNS here when a card is tapped, so this key is the
+        // only surviving record of what the rail said — MAIN's dial reads it.
+        val edit = preferences().edit().putString(DEFAULT_PROTOCOL, protocol.coreName)
+        if (protocol != Protocol.MASTERDNS) edit.putString(LAST_MAIN_PROTOCOL, protocol.coreName)
+        edit.apply()
         // The chain's outer leg follows the rail, so re-record it whenever the
         // pick changes while the card is armed. Without this, arming on MASQUE and
         // then switching to WireGuard would still tunnel Psiphon through MASQUE.
@@ -7992,32 +14881,68 @@ class MainActivity : Activity() {
 
         // Keep the rail in sync when the change came from somewhere else (the
         // mode screen, a restored preference) rather than from a rail tap.
-        // Animated for a user tap, instant for a scan-driven change. The 330ms
-        // overshoot slide plus the chip's fade-to-zero-and-back is the right
-        // feedback for somebody who just pressed a cell; run once per rung by the
-        // Auto Scan it is three more blinks in the area the user is already
-        // watching. The labels still change, so the search stays visible.
-        val animate = autoScanIndex < 0
-        transportRail.select(Protocol.entries.indexOf(protocol), animate = animate)
+        // Animated: the 330ms overshoot slide plus the chip's fade-to-zero-and-back
+        // is the right feedback for somebody who just pressed a cell.
+        // 3.4.31: the rail's index space excludes MASTERDNS (not on the rail).
+        // When MasterDNS is the active transport, indexOf returns -1 and
+        // select() no-ops on purpose — an unhighlighted rail is the honest
+        // display for a transport that has no cell. DO NOT coerce -1 to 0:
+        // that would paint MASQUE as selected while MasterDNS connects.
+        transportRail.select(railProtocols.indexOf(protocol), animate = true)
         chipProtocol.animate().cancel()
-        if (!animate) {
-            // Alpha reset explicitly: cancel() leaves whatever value the fade had
-            // reached, so a scan starting mid-animation could freeze the chip
-            // half-transparent.
-            chipProtocol.alpha = 1f
-            chipProtocol.text = protocol.label.uppercase()
-            return
-        }
         chipProtocol.animate().alpha(0f).setDuration(80)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
-                chipProtocol.text = protocol.label.uppercase()
+                chipProtocol.text = transportLabel(protocol).uppercase()
                 chipProtocol.animate().alpha(1f)
                     .setDuration(160)
                     .setInterpolator(DecelerateInterpolator())
                     .start()
             }
             .start()
+    }
+
+    /** Stop whatever tunnel is up or coming up. The single stop sequence. */
+    private fun disconnectTunnelFromUi() {
+        startService(Intent(this, MsnGuardVpnService::class.java).setAction(MsnGuardVpnService.ACTION_DISCONNECT))
+        showDisconnected(Strings.t("Disconnecting"))
+    }
+
+    /**
+     * MAIN's big dial. STOP is untouched; only the connect half is guarded.
+     *
+     * The rule is the user's: MAIN's button connects MAIN's eight rail
+     * transports and never a DNS config, and the DNS page's play button is the
+     * only way to dial DNS. `selectedProtocol` can legitimately be MASTERDNS here
+     * — a DNS card writes it — so a connect would otherwise reach the service
+     * with the DNS protocol and start that engine from the MAIN screen.
+     *
+     * The fallback is the last rail pick, not a silent no-op: the user pressed
+     * connect and expects a tunnel. Only when no MAIN pick was ever recorded is
+     * there nothing honest to dial, and then it says so instead of guessing.
+     */
+    private fun onMainDialTapped() {
+        // A live session of either kind goes down the old path untouched: the
+        // stop half must behave exactly as it did before this guard existed, and
+        // a DNS session does not set TunnelStatus, so it is named here — otherwise
+        // a tap while DNS is up would rewrite the protocol before stopping.
+        if (TunnelStatus.isActive() ||
+            MasterDnsEngine.isRunning ||
+            SlipNetEngine.isRunning ||
+            visualState == OrbitDialView.State.CONNECTING
+        ) {
+            toggleTunnel()
+            return
+        }
+        if (selectedProtocol == Protocol.MASTERDNS) {
+            // Nothing recorded means nothing to fall back to, so pick the app's
+            // own first-run default rather than refusing the tap: the user asked
+            // for a tunnel and MASQUE is what a fresh install would have dialled
+            // anyway. Writing it through updateConnectionMode also records it, so
+            // the rail highlights it and the next tap needs no decision.
+            updateConnectionMode(lastMainProtocol() ?: Protocol.MASQUE)
+        }
+        toggleTunnel()
     }
 
     private fun toggleTunnel() {
@@ -8029,21 +14954,10 @@ class MainActivity : Activity() {
         // the UI sat on "Connecting" until the tunnel came up on its own or the
         // user force-stopped the app.
         if (TunnelStatus.isActive() || visualState == OrbitDialView.State.CONNECTING) {
-            // A tap during the ladder is the user overruling it, so the scan stops
-            // here and the transport they started from comes back. Left running, the
-            // next rung would dial 1.5s after they asked everything to stop.
-            if (autoScanIndex >= 0) {
-                ConnectionLog.record("Auto Scan: cancelled by the user")
-                endAutoScan(restoreSelection = true)
-            }
-            startService(Intent(this, MsnGuardVpnService::class.java).setAction(MsnGuardVpnService.ACTION_DISCONNECT))
-            showDisconnected(Strings.t("Disconnecting"))
+            disconnectTunnelFromUi()
             return
         }
 
-        // Decided BEFORE the consent dialog, because the answer depends on the
-        // selection and the user is about to be able to change nothing else.
-        if (shouldAutoScan()) beginAutoScan()
         val config = configJson()
         // Proxy mode needs no VPN consent at all — no TUN is created, so asking for
         // it would put a system dialog in front of a feature that does not use the
@@ -8087,10 +15001,6 @@ class MainActivity : Activity() {
         trafficSpeedTx = 0
         trafficSpeedRx = 0
         showConnecting()
-        // Every rung gets its own deadline, armed here so it covers the paths that
-        // never report anything back — see [armAutoScanWatchdog]. A no-op when no
-        // scan is running.
-        armAutoScanWatchdog()
         startForegroundService(Intent(this, MsnGuardVpnService::class.java)
             .setAction(MsnGuardVpnService.ACTION_CONNECT)
             .putExtra(MsnGuardVpnService.EXTRA_CONFIG, config))
@@ -8126,15 +15036,25 @@ class MainActivity : Activity() {
     private fun foxySectionHead(title: String): LinearLayout {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bar.addView(label(title.uppercase(), 11.5f, MUTED, TypefaceStyle.MEDIUM).apply {
-            // Violet Ink / Ice Light head: small tracked uppercase, nothing else
-            letterSpacing = 0.11f
+            // Violet Ink / Ice Light head: small tracked uppercase, nothing else.
+            // 3.4.25 (audit §6.3): letter-spacing on Arabic script disconnects
+            // the letters inside Persian words — OrbitSectionHeader already
+            // zeroes it for non-English; the same rule applies here.
+            letterSpacing = if (AppLanguage.current() == "fa") 0f else 0.11f
             setPadding(dp(2), 0, 0, 0)
         })
         return bar
     }
 
     /** Connection info row: a framed neon card — fill = surface, hairline stroke
-     *  in the row's own neon accent (server=violet, status=blue, quota=amber). */
+     *  in the row's own neon accent (server=violet, status=blue, quota=amber).
+     *
+     *  3.4.25 (audit §6.1, the screenshots): the row had NO gap between title
+     *  and value, so in RTL Persian the two ran together as one string
+     *  (قطع شدوضعیت). The value now carries its own start margin, is capped
+     *  at 55% of the row, and wraps to two lines in fa/zh/ru (single line
+     *  with an ellipsis in English); the title wraps too and pins to the
+     *  start edge so long Persian titles cannot push the value around. */
     private fun foxyInfoRow(title: String, value: String, valueColor: Int, accent: Int): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -8143,14 +15063,32 @@ class MainActivity : Activity() {
             minimumHeight = dp(52)
             background = Sculpt.sculptedBackground(resources.displayMetrics.density, foxyC(SURFACE.toLong(), 0xFFFFFFFF), 16, stroke = accent)
         }
-        row.addView(label(title, 13f, MUTED), LinearLayout.LayoutParams(
+        // QOBEAR PATTERN (3.4.26): title takes all the slack (weight 1) and
+        // pins to the row's START edge; value is WRAP_CONTENT so the title's
+        // weight pushes it hard against the END edge. START/END flip with the
+        // locale (needs android:supportsRtl, added in the Manifest) — title on
+        // the RIGHT in Persian, value on the LEFT, exactly like the reference
+        // app's Arrangement.SpaceBetween rows. One line each; the row keeps
+        // its fixed 52dp height — my earlier half-width/maxLines=2 value made
+        // long Persian wrap and grow the row.
+        row.addView(label(title, 13f, MUTED).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.START
+            textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
+        }, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
         ))
-        val valueLabel = label(value, 13.5f, valueColor)
+        val valueLabel = label(value, 13.5f, valueColor).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END
+            textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_END
+        }
         row.tag = valueLabel  // fetchFoxyQuota updates this in place
         row.addView(valueLabel, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ))
+        ).apply { marginStart = dp(12) })
         return row
     }
 
@@ -8187,7 +15125,9 @@ class MainActivity : Activity() {
             text = title
             textSize = 13.5f
             gravity = Gravity.CENTER
-            letterSpacing = 0.02f
+            // 3.4.25 (audit §6.3): zero the tracking on Persian — the buttons
+            // carry translated text and letter-spacing breaks Arabic joining.
+            letterSpacing = if (AppLanguage.current() == "fa") 0f else 0.02f
             textSize = 12.5f
             isClickable = true
             isFocusable = true
@@ -8207,7 +15147,12 @@ class MainActivity : Activity() {
         content.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(createHeaderBackButton { closeFoxySettingScreen() }, LinearLayout.LayoutParams(dp(48), dp(48)))
-            addView(label("\uD83E\uDD8A  " + Strings.t("Foxy Account & Setting"), 21f, INK, TypefaceStyle.MEDIUM).apply { setPadding(dp(4), 0, 0, 0) })
+            addView(label("\uD83E\uDD8A  " + Strings.t("Foxy Account & Setting"), 21f, INK, TypefaceStyle.MEDIUM).apply {
+                setPadding(dp(4), 0, 0, 0)
+                // 3.4.25 (audit §6.5): the long Persian title + emoji can clip
+                // on a 360dp phone — let it take a second line instead.
+                maxLines = 2
+            })
         })
 
         val pending = com.msnguard.vpn.foxy.FoxyTunnel.signInStatus(this)
@@ -8233,11 +15178,13 @@ class MainActivity : Activity() {
 
         val chip = label(Strings.t("ACCOUNT: not signed in"), 11f, foxyC(0xFFC7C7D1, 0xFF4E6069), TypefaceStyle.MEDIUM).apply {
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            letterSpacing = 0.10f
+            // 3.4.25 (audit §6.3): the chip carries translated text — all-caps
+            // tracking on Persian breaks the letter joining.
+            letterSpacing = if (AppLanguage.current() == "fa") 0f else 0.10f
             background = roundedBackground(Color.TRANSPARENT, 14, foxyC(0xFF3A3A46, palette.divider.toLong()))
         }
         when (pending) {
-            "pending" -> { chip.text = "WAITING: check your email for the code"; chip.setTextColor(foxyViolet()); chip.background = roundedBackground(Color.TRANSPARENT, 14, foxyC(0xFF3A3A46, palette.divider.toLong())) }
+            "pending" -> { chip.text = Strings.t("Waiting — check your email for the code"); chip.setTextColor(foxyViolet()); chip.background = roundedBackground(Color.TRANSPARENT, 14, foxyC(0xFF3A3A46, palette.divider.toLong())) }
             "active" -> {
                 chip.text = Strings.t("ACCOUNT: signed in")
                 chip.setTextColor(0xFF6B5BD6.toInt())
@@ -8295,7 +15242,7 @@ class MainActivity : Activity() {
         // mock footer: green dot + "Traffic exits via the Fastly edge — HTTP/2 CONNECT"
         val fastlyLine = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(12), 0, 0) }
         fastlyLine.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(7) }
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(7) }
             background = roundedBackground(0xFF22C55E.toInt(), 4, 0xFF22C55E.toInt())
         })
         fastlyLine.addView(label(Strings.t("Traffic exits via the Fastly edge — HTTP/2 CONNECT"), 11f, foxyC(0xFF9A9AA6, 0xFF5B6D75)))
@@ -8403,6 +15350,18 @@ class MainActivity : Activity() {
             }
         }
         tuningCard.addView(muxRow, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // FoxyVPN 2.0.3/2.0.4 relayer: pick how Foxy's control-plane requests
+        // reach Mozilla when the direct path is blocked (failover codes or a
+        // dead network). The candidate relayer list itself comes from the
+        // remote config; only the provider choice is stored here.
+        val relayerRow = foxyInfoRow(
+            Strings.t("Relayer"),
+            foxyRelayerProviderLabel(com.msnguard.vpn.foxy.FoxySettings.relayerProvider(this)),
+            INK, palette.amber,
+        )
+        relayerRow.setOnClickListener { chooseFoxyRelayer(relayerRow) }
+        tuningCard.addView(relayerRow, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         tuningCard.addView(label(Strings.t("These controls affect Foxy only. Changes apply on the next Foxy connection."), 11f, MUTED).apply { setPadding(dp(2), dp(12), 0, 0) })
         content.addView(tuningCard, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
 
@@ -8432,6 +15391,100 @@ class MainActivity : Activity() {
     }
 
     private fun closeFoxySettingScreen() { foxySettingPage?.let { animatePageClose(it) { foxySettingPage = null } }; openSettingsScreen() }
+
+    /** Localized label for a Foxy relayer provider constant. */
+    private fun foxyRelayerProviderLabel(provider: String): String = when (provider.trim().uppercase()) {
+        RELAYER_DIRECT -> Strings.t("Direct connection")
+        RELAYER_CUSTOM -> Strings.t("Custom")
+        else -> Strings.t("Automatic (recommended)")
+    }
+
+    /** Foxy page Relayer row: provider choice sheet; Custom opens a URL
+     *  prompt (FoxyVPN 2.0.3/2.0.4 relayer port). */
+    private fun chooseFoxyRelayer(relayerRow: android.view.View) {
+        val providers = listOf(RELAYER_DIRECT, RELAYER_AUTOMATIC, RELAYER_CUSTOM)
+        showChoiceSheet(
+            title = Strings.t("Relayer"),
+            subtitle = Strings.t("Relay Foxy requests through a backup server when direct access is blocked."),
+            options = providers,
+            selected = com.msnguard.vpn.foxy.FoxySettings.relayerProvider(this),
+            label = { foxyRelayerProviderLabel(it) },
+            description = { "" },
+        ) { chosen ->
+            if (chosen == RELAYER_CUSTOM) {
+                promptFoxyCustomRelayerUrl { url ->
+                    com.msnguard.vpn.foxy.FoxySettings.saveRelayer(this, chosen, url)
+                    val scheme = url.substringBefore("://").ifBlank { "custom" }
+                    ConnectionLog.record("Foxy: relayer set to custom ($scheme)")
+                    (relayerRow.tag as? TextView)?.text = foxyRelayerProviderLabel(chosen)
+                }
+            } else {
+                com.msnguard.vpn.foxy.FoxySettings.saveRelayer(
+                    this, chosen, com.msnguard.vpn.foxy.FoxySettings.customRelayerUrl(this))
+                ConnectionLog.record("Foxy: relayer set to $chosen")
+                (relayerRow.tag as? TextView)?.text = foxyRelayerProviderLabel(chosen)
+            }
+        }
+    }
+
+    /** URL entry sheet for the Custom relayer provider; validates http/https
+     *  and a non-empty host before saving. */
+    private fun promptFoxyCustomRelayerUrl(onSaved: (String) -> Unit) {
+        val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        val field = EditText(this).apply {
+            setText(com.msnguard.vpn.foxy.FoxySettings.customRelayerUrl(this@MainActivity))
+            hint = "https://example.org"
+            setTextColor(INK)
+            setHintTextColor(MUTED)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setPadding(dp(18), 0, dp(18), 0)
+            background = roundedBackground(SURFACE_VARIANT, 16, SURFACE_VARIANT)
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            background = roundedBackground(SURFACE, 28, SURFACE)
+        }
+        sheet.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(createHeaderBackButton { dialog.dismiss() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(label(Strings.t("Custom relayer URL"), 22f, INK, TypefaceStyle.MEDIUM))
+        })
+        sheet.addView(label(Strings.t("Relay Foxy requests through a backup server when direct access is blocked."), 14f, MUTED), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(48); topMargin = dp(-4); bottomMargin = dp(20) })
+        sheet.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+        sheet.addView(createSettingsButton(Strings.t("Save")) {
+            val url = field.text.toString().trim()
+            // Empty is a real error, not "clear": provider stays CUSTOM while
+            // the URL becomes "", getCandidateRelayers turns that into DIRECT
+            // silently, and the settings row keeps claiming a custom relayer
+            // (v3.2.27 audit). Switch back to Automatic instead of saving blank.
+            if (url.isEmpty()) {
+                field.error = Strings.t("Enter a valid http or https URL")
+                return@createSettingsButton
+            }
+            if (!com.msnguard.vpn.foxy.FoxySettings.validCustomRelayerUrl(url)) {
+                field.error = Strings.t("Enter a valid http or https URL")
+                return@createSettingsButton
+            }
+            onSaved(url)
+            dialog.dismiss()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(16) })
+        dialog.setContentView(FrameLayout(this).apply {
+            setPadding(dp(16), 0, dp(16), dp(16))
+            addView(sheet)
+        })
+        dialog.show()
+        dialog.window?.apply {
+            mirrorDialog(dialog)
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+            setDimAmount(0.62f)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+        }
+    }
 
     /** The Foxy page's Server row: open a real country chooser over the
      *  cached RemoteSettings list, falling back to a live fetch. */
@@ -8556,209 +15609,6 @@ class MainActivity : Activity() {
 
 
     /**
-     * Whether this connect should start the one-time transport search.
-     *
-     * Three conditions, and each one closes a way the scan could be the wrong
-     * behaviour rather than a helpful one:
-     *
-     *  - the latch is unset. That is what "only once, then remembered" means.
-     *  - the selection is ON the ladder. Somebody who deliberately picked Tor or
-     *    Psiphon has expressed a choice this must not overrule — and that same check
-     *    covers the chain, since Psiphon/Tor-over-WARP is only reachable from those
-     *    two selections and neither is on the ladder.
-     *  - VPN mode. Every rung after the first needs a TUN; in SOCKS mode SHARD has
-     *    no data path at all and switching transports under a user who is pointing
-     *    apps at a local port would break them silently.
-     */
-    private fun shouldAutoScan(): Boolean {
-        if (preferences().getBoolean(AUTO_SCAN_DONE, false)) return false
-        if (selectedProtocol !in AUTO_SCAN_LADDER) return false
-        if (CoreConfig.proxyOnly(this)) return false
-        return true
-    }
-
-    /**
-     * Arms the ladder at the selected transport.
-     *
-     * Starts from where the USER is, not from rung 0: the selection is WireGuard by
-     * default, so the common case starts at the top anyway, and a user who moved the
-     * rail before their first connect gets their pick tried first.
-     */
-    private fun beginAutoScan() {
-        autoScanBefore = selectedProtocol
-        autoScanIndex = AUTO_SCAN_LADDER.indexOf(selectedProtocol).coerceAtLeast(0)
-        autoScanToken++
-        ConnectionLog.record(
-            "Auto Scan: first connect — trying ${AUTO_SCAN_LADDER.drop(autoScanIndex).joinToString(", ") { it.label }}"
-        )
-    }
-
-    /**
-     * Advances the ladder after a rung failed, or ends the scan when none is left.
-     *
-     * Three callers, because a rung can die three ways and only one of them is a
-     * clean failure report:
-     *  - the service's FAILED broadcast;
-     *  - this screen's verification gate (handshake up, no traffic);
-     *  - [armAutoScanWatchdog], which is the one that matters most — with
-     *    auto-reconnect on (the default) the service does NOT broadcast FAILED for a
-     *    core that exited; it re-dials the same blocked transport on a backoff. A
-     *    ladder listening only for FAILED would sit on rung one forever.
-     *
-     * @param stopCurrent sends ACTION_DISCONNECT before moving on. Also what cancels
-     *   the service's own retry loop (it sets `userInitiatedStop`), so the abandoned
-     *   rung cannot come back under the next one. False only when the caller has
-     *   already sent it.
-     * @return true when it took over the paint and started another rung, so the
-     *   caller must not draw its own failure.
-     */
-    private fun advanceAutoScan(stopCurrent: Boolean = true): Boolean {
-        if (autoScanIndex < 0) return false
-        // A rung already being replaced must not be replaced twice — see
-        // [autoScanSettling]. Returns true so the caller still suppresses its own
-        // failure paint: a handover IS in progress, just not a new one.
-        if (autoScanSettling) return true
-        // Invalidate the watchdog for the rung that just died before starting the
-        // next one, or its timeout would fire into the new attempt.
-        autoScanToken++
-        val next = autoScanIndex + 1
-        if (next >= AUTO_SCAN_LADDER.size) {
-            ConnectionLog.record("Auto Scan: no transport carried traffic on this network")
-            // Latch even when nothing carried: the scan is done either way.
-            // Otherwise every later cold start repeats the whole ladder.
-            preferences().edit().putBoolean(AUTO_SCAN_DONE, true).apply()
-            endAutoScan(restoreSelection = true)
-            return false
-        }
-        autoScanIndex = next
-        autoScanSettling = true
-        val protocol = AUTO_SCAN_LADDER[next]
-        ConnectionLog.record("Auto Scan: ${protocol.label} next")
-        if (stopCurrent) {
-            // Keeps the abandoned rung's DISCONNECTED broadcast from painting "Not
-            // connected" over the scan's own progress line.
-            suppressNextDisconnectedPaint = true
-            startService(Intent(this, MsnGuardVpnService::class.java)
-                .setAction(MsnGuardVpnService.ACTION_DISCONNECT))
-        }
-        // Repaints the rail and the chip as well as writing the preference, so the
-        // user watches the search move — this is the whole point of doing it here
-        // rather than inside the service.
-        updateConnectionMode(protocol)
-        showConnectionProgress(Strings.t("Auto Scan"), "Trying ${protocol.label}…")
-        // The previous rung's session may still be unwinding. Consent is already
-        // granted at this point (the first rung asked for it), so this goes straight
-        // to the service.
-        val token = autoScanToken
-        sessionHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            // A user tap or a fresh connect between the schedule and here moved the
-            // token on; this attempt is stale.
-            if (token != autoScanToken || autoScanIndex != next) return@postDelayed
-            autoScanSettling = false
-            connect(configJson())
-        }, AUTO_SCAN_HANDOVER_MS)
-        return true
-    }
-
-    /**
-     * How long a rung gets to reach a VERIFIED connection before the ladder moves on.
-     *
-     * Per transport, because their failure modes differ in kind. WireGuard either
-     * handshakes in a few seconds or is being dropped, so waiting longer only wastes
-     * the user's time. MASQUE does not fail fast when blocked — it keeps trying
-     * gateways — so its number is a cap on that search. WoW raises two tunnels in
-     * sequence. SHARD races a slice of its node pool and then has to bring up xray
-     * plus tun2socks.
-     *
-     * Each budget already contains [VERIFY_TIMEOUT_MS] (18s), because the clock
-     * starts at the connect and the gate runs after the handshake.
-     */
-    private fun autoScanBudgetMs(protocol: Protocol): Long = when (protocol) {
-        // The first-connect ladder is a UI deadline, not the core's scan
-        // deadline. Give MASQUE 80s so ECH/API delays do not evict it at 48s.
-        Protocol.WIREGUARD -> 32_000L
-        // Reference startup budget includes API activation retries plus the
-        // complete balanced H2/IPv4 gateway scan.
-        Protocol.MASQUE -> if (CoreConfig.mimArmed(this)) 300_000L else 300_000L
-        Protocol.WARP_IN_WARP -> 55_000L
-        else -> 240_000L // SHARD: 31 slices x12s=372s worst, 5 successes at slice 19 ≈228s — 240 covers it; 45s killed slice 4/31
-    }
-
-    /**
-     * Per-rung deadline. Armed by [connect] for every attempt while a scan is running.
-     *
-     * This is the ladder's real driver: it does not care WHY a rung did not arrive,
-     * only that it did not. It fires on a blocked handshake, on a core that keeps
-     * silently retrying itself, and on a Psiphon-style path that never reports
-     * anything at all.
-     */
-    private fun armAutoScanWatchdog() {
-        if (autoScanIndex < 0) return
-        val rung = autoScanIndex
-        val token = autoScanToken
-        sessionHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            if (token != autoScanToken || autoScanIndex != rung) return@postDelayed
-            // Verified and live — nothing to do. completeAutoScan() has normally
-            // already moved the token by now; this is the belt to that braces.
-            if (visualState == OrbitDialView.State.CONNECTED ||
-                visualState == OrbitDialView.State.DEGRADED
-            ) return@postDelayed
-            val protocol = AUTO_SCAN_LADDER[rung]
-            ConnectionLog.record(
-                "Auto Scan: ${protocol.label} did not carry traffic in" +
-                    " ${autoScanBudgetMs(protocol) / 1000}s"
-            )
-            // Cancels the verification gate too: it may still be waiting on bytes
-            // from the tunnel this abandons, and its own failure path would then
-            // advance the ladder a second time.
-            cancelVerification()
-            if (!advanceAutoScan()) {
-                showFailure(Strings.t("No transport connected on this network — try again or pick one yourself"))
-            }
-        }, autoScanBudgetMs(AUTO_SCAN_LADDER[rung]))
-    }
-
-    /**
-     * Records the winner and stops the search.
-     *
-     * The transport is already selected and persisted by [updateConnectionMode], so
-     * all that is left is the latch — which is written only from here, on a rung
-     * that verified, so a scan interrupted by a dead network can run again.
-     */
-    private fun completeAutoScan() {
-        if (autoScanIndex < 0) return
-        ConnectionLog.record("Auto Scan: ${selectedProtocol.label} works — remembered for next time")
-        preferences().edit().putBoolean(AUTO_SCAN_DONE, true).apply()
-        endAutoScan(restoreSelection = false)
-    }
-
-    /** Clears the scan's state. [restoreSelection] puts the user's own pick back. */
-    private fun endAutoScan(restoreSelection: Boolean) {
-        // The scan is over either way — it verified, the ladder ran out, or the
-        // user cancelled it. Latching here is the fix for "Auto Scan runs on
-        // every connect": previously only completeAutoScan() (a rung that
-        // carried traffic) set AUTO_SCAN_DONE, so a cancelled scan or one that
-        // found nothing re-ran the whole ladder on the next tap — 100 times if
-        // the user tapped 100 times.
-        preferences().edit().putBoolean(AUTO_SCAN_DONE, true).apply()
-        autoScanIndex = -1
-        autoScanToken++
-        autoScanSettling = false
-        val before = autoScanBefore
-        autoScanBefore = null
-        if (restoreSelection && before != null && before != selectedProtocol) {
-            updateConnectionMode(before)
-        }
-        // The card slot was frozen for the whole search ([renderChainCard]), and the
-        // winner is only known now. Called unconditionally: updateConnectionMode()
-        // above is a no-op when the selection did not change, and the SHARD winner
-        // reaches this line with the chain card still occupying the slot.
-        renderChainCard()
-    }
-
-    /**
      * The config for the next connect.
      *
      * The chain marker replaces the protocol only when PSIPHON is selected and the
@@ -8828,19 +15678,33 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun showConnecting(detail: String? = null, progress: Int = -1) {
+    private fun showConnecting(detail: String? = null, progress: Int = -1, steps: Int = 0) {
         // The percentage arrives on its own broadcasts, most of which carry no new
         // text, so it is applied before the shared progress renderer rather than
         // through it.
         orbitDial.progressPercent = progress
-        showConnectionProgress(Strings.t("Connecting"), detail ?: Strings.tf("Starting %s tunnel", selectedProtocol.label))
+        // "· 2/5" step counter: derived from the same percentage the service
+        // publishes, so the dial (percent) and the line (n/N) can never disagree.
+        // steps == 0 (Tor: continuous bootstrap %) → no counter.
+        val base = detail ?: Strings.tf("Starting %s tunnel", transportLabel())
+        val line = if (steps > 0 && progress in 1..100) {
+            val step = (steps * progress + 99) / 100
+            "$base · ${step.coerceIn(1, steps)}/$steps"
+        } else {
+            base
+        }
+        // 3.4.71: on the DNS rail the engine is already scanning resolvers while
+        // this row still shows its start percentage — the ticker paints the real
+        // counts over the detail line until the listener answers.
+        if (selectedProtocol == Protocol.MASTERDNS) startDnsScanTicker()
+        showConnectionProgress(Strings.t("Connecting"), line)
     }
 
     private fun showStarting() {
         // STARTING and SCANNING are also CONNECTING on the dial, so a stale
         // percentage from the previous attempt would still be drawn.
         orbitDial.progressPercent = -1
-        showConnectionProgress(Strings.t("Starting"), "Preparing ${selectedProtocol.label} tunnel")
+        showConnectionProgress(Strings.t("Starting"), "Preparing ${transportLabel()} tunnel")
     }
 
     private fun showScanning() {
@@ -8862,29 +15726,30 @@ class MainActivity : Activity() {
         // The headline is text, so it takes the text-safe accent. On the dark
         // palette PRIMARY_TEXT == primary, so this is a no-op there.
         connectionTitle.setTextColor(PRIMARY_TEXT)
-        // During the one-time Auto Scan every progress broadcast is relabelled here,
-        // in the single place they all pass through. Without it the service's own
-        // STARTING/SCANNING/CONNECTING lines ("Preparing MASQUE tunnel") overwrite
-        // the ladder's line a moment after it is drawn, and a user watching the
-        // screen cannot tell an automatic search from an ordinary connect.
-        if (autoScanIndex >= 0) {
-            connectionTitle.text = Strings.t("Auto Scan")
-            connectionDetail.text = Strings.tf("Trying %s", AUTO_SCAN_LADDER[autoScanIndex].label) +
-                Strings.tf(" (%s of %s)", autoScanIndex + 1, AUTO_SCAN_LADDER.size)
-        } else {
-            connectionTitle.text = title
-            connectionDetail.text = detail
-        }
+        connectionTitle.text = title
+        connectionDetail.text = detail
         footerWave.setLit(false)
         setModeEnabled(false)
     }
 
     private fun showConnected(restored: Boolean = false) {
-        // The winner of a one-time Auto Scan is recorded here and nowhere else: this
-        // is the only point in the app that means "traffic really passes", which is
-        // the whole bar the ladder was searching for. A no-op when no scan is running.
-        completeAutoScan()
+        // 3.4.71: connected — the scan numbers stop being shown, even if the
+        // engine keeps scanning in the background (the early-connect case).
+        // 3.4.72: a SlipNet display scan is also ended here — its numbers only
+        // describe the connect, and it would otherwise keep probing after it.
+        // 3.4.86: except in proxy mode, where the session is proven by its s0
+        // listener while the engine is in the middle of its scan — there the
+        // numbers are the only thing that tells the user the connect is still
+        // working, so the ticker keeps running until the scan settles.
+        val proxyScanAfterConnect =
+            TunnelStatus.isProxyMode && isDnsSession() && !dnsScanFinished()
+        if (proxyScanAfterConnect) startDnsScanTicker() else stopDnsScanTicker()
+        DnsDisplayScan.cancel()
         visualState = OrbitDialView.State.CONNECTED
+        // The screen now claims the session — tell the row it may too. This
+        // covers every route here: the verification gate passing, the two
+        // engine-bypass paths, and the restored-on-recreate paint.
+        reportVerifyState(MsnGuardVpnService.VERIFY_PHASE_CONNECTED)
         exitLookupAllowed = true
         orbitDial.state = visualState
         orbitDial.progressPercent = -1
@@ -8909,11 +15774,15 @@ class MainActivity : Activity() {
             // Say what is actually carrying traffic. With the chain armed the rail
             // reads PSIPHON or TOR, so "<transport> tunnel is active" hides the WARP
             // leg that is doing the circumvention.
-            chainRunning() && restored -> Strings.tf("%s over WARP recovered", selectedProtocol.label)
-            chainRunning() -> Strings.tf("%s over WARP is active", selectedProtocol.label)
-            restored -> Strings.tf("%s tunnel recovered", selectedProtocol.label)
-            else -> Strings.tf("%s tunnel is active", selectedProtocol.label)
+            chainRunning() && restored -> Strings.tf("%s over WARP recovered", transportLabel())
+            chainRunning() -> Strings.tf("%s over WARP is active", transportLabel())
+            restored -> Strings.tf("%s tunnel recovered", transportLabel())
+            else -> Strings.tf("%s tunnel is active", transportLabel())
         }
+        // 3.4.86: this line is what the proxy-mode scan hands back to when the
+        // engine's scan settles; cached here because nothing else rewrites it
+        // while the session stays connected.
+        connectedDetailText = connectionDetail.text?.toString()
         footerWave.setLit(true)
         chipLatency.text = Strings.t("Latency …")
         startSessionTimer(restored)
@@ -8957,10 +15826,14 @@ class MainActivity : Activity() {
         footerWave.setLit(false)
         connectionDetail.text = detail ?: Strings.t("Check the server and try again")
         setModeEnabled(true)
+        // 3.4.82 (work 2): no session, no counts.
+        refreshMasterDnsResolverCards()
     }
 
     private fun showDisconnected(detail: String = Strings.t("Tap the dial to connect")) {
         latencyRequest++
+        // 3.4.71: no session, no scan line.
+        stopDnsScanTicker()
         cancelVerification()
         clearCoreExitIp()
         stopAutoPing()
@@ -8976,6 +15849,8 @@ class MainActivity : Activity() {
         footerWave.setLit(false)
         connectionDetail.text = detail
         setModeEnabled(true)
+        // 3.4.82 (work 2): a dash, never the count the last session left.
+        refreshMasterDnsResolverCards()
         refreshPublicIp()
     }
 
@@ -9192,19 +16067,22 @@ class MainActivity : Activity() {
         // screen.
         val shardSelected = selectedProtocol == Protocol.SHARD
         val masqueSelected = selectedProtocol == Protocol.MASQUE
-        // Frozen while the Auto Scan is walking the ladder. The swap is one card
-        // disappearing and another taking its place, and the ladder changes the
-        // selection three times in a single connect — so the user watched the OVER
-        // WARP card vanish and come back mid-search, which is the flicker they
-        // reported. [endAutoScan] repaints once the search is over, so the slot
-        // always catches up to the transport that actually won.
-        if (autoScanIndex < 0) {
-            chainCard.visibility = if (!shardSelected && !masqueSelected) View.VISIBLE else View.GONE
-            smartSplitCard.visibility = if (shardSelected) View.VISIBLE else View.GONE
-            mimCard.visibility = if (masqueSelected) View.VISIBLE else View.GONE
-        }
+        val wowSelected = selectedProtocol == Protocol.WARP_IN_WARP
+        val wireguardSelected = selectedProtocol == Protocol.WIREGUARD
+        // WoW hands its slot to the gool card: the chain card would only sit
+        // there greyed ("only for the PSIPHON and TOR transports"), and the
+        // gool carrier choice is what actually belongs under a WoW selection.
+        chainCard.visibility = if (!shardSelected && !masqueSelected && !wowSelected && !wireguardSelected) View.VISIBLE else View.GONE
+        smartSplitCard.visibility = if (shardSelected) View.VISIBLE else View.GONE
+        mimCard.visibility = if (masqueSelected) View.VISIBLE else View.GONE
+        goolCard.visibility = if (wowSelected) View.VISIBLE else View.GONE
+        // WireGuard hands its slot to the masque-carrier card (3.2.45), exactly
+        // the way WoW hands its slot to the gool card.
+        wgOverMasqueCard.visibility = if (wireguardSelected) View.VISIBLE else View.GONE
         renderSmartSplitCard()
         renderMimCard()
+        renderGoolCard()
+        renderWgOverCard()
         // The AI MODE chip rides the chip line, but the same repaint decides
         // transport applicability and the connected lock, so it is painted here
         // too — one place, the same rules as the cards.
@@ -9236,7 +16114,7 @@ class MainActivity : Activity() {
      *
      * This has to be the SAME constant the service side reads for that key, and
      * the two sides disagreed for Tor: the toggle row default on this side was
-     * [CHAIN_ARMED_DEFAULT] (off) while TorManager arms its key with true — so on
+     * [CHAIN_ARMED_DEFAULT] (false then) while TorManager arms its key with true — so on
      * a fresh install the switch painted OFF, yet the service chained Tor into
      * WARP. Field report: "the switch is off but Tor still connected through
      * WARP; toggling it on and then off is the only thing that fixes it" — the
@@ -9260,7 +16138,7 @@ class MainActivity : Activity() {
         preferences().edit().putBoolean(chainPrefKey(protocol), armed).apply()
         val inner = if (protocol == Protocol.TOR) "Tor" else "Psiphon"
         if (armed) {
-            ConnectionLog.record("$inner-over-WARP armed: outer WireGuard by default, $inner inside it")
+            ConnectionLog.record("$inner-over-WARP armed: outer auto (MASQUE first, then WireGuard, then WoW), $inner inside it")
         } else {
             ConnectionLog.record("$inner-over-WARP disarmed")
         }
@@ -9335,6 +16213,79 @@ class MainActivity : Activity() {
         }
         mimCard.setUnavailable(reason, applicable = applies)
         mimCard.setArmed(CoreConfig.mimArmed(this))
+    }
+
+    /**
+     * Paints the gool card. Same rules as [renderMimCard]:
+     *
+     *  - not WoW: the card is GONE, so the reason is only for the repaint that
+     *    lands mid-animation;
+     *  - connected: the same lock the transport rail gets — the carrier choice
+     *    only takes effect on the next connect.
+     */
+    private fun renderGoolCard() {
+        val applies = selectedProtocol == Protocol.WARP_IN_WARP
+        val reason = when {
+            !applies -> Strings.t("only for the WoW transport")
+            !modeControlsEnabled -> Strings.t("disconnect to change")
+            else -> null
+        }
+        goolCard.setUnavailable(reason, applicable = applies)
+        goolCard.setArmed(CoreConfig.goolOverMasque(this))
+    }
+
+    /**
+     * Records the gool carrier choice. Takes effect on the next connect, like
+     * every other slot-card switch.
+     *
+     * ON by default (see [CoreConfig.GOOL_OVER_MASQUE_PREF]): ON is the foreign
+     * exit, OFF is the classic wireguard-in-wireguard every earlier WoW build
+     * shipped.
+     */
+    private fun setGoolArmed(armed: Boolean) {
+        preferences().edit().putBoolean(CoreConfig.GOOL_OVER_MASQUE_PREF, armed).apply()
+        if (armed) {
+            ConnectionLog.record(
+                "Gool-over-Masque armed: wireguard registers through the masque tunnel for a foreign exit"
+            )
+        } else {
+            ConnectionLog.record(
+                "Gool-over-Masque disarmed: classic wireguard-in-wireguard, local warp exit"
+            )
+        }
+    }
+
+    /** The WireGuard card's twin of [renderGoolCard]. */
+    private fun renderWgOverCard() {
+        val applies = selectedProtocol == Protocol.WIREGUARD
+        val reason = when {
+            !applies -> Strings.t("only for the WireGuard transport")
+            !modeControlsEnabled -> Strings.t("disconnect to change")
+            else -> null
+        }
+        wgOverMasqueCard.setUnavailable(reason, applicable = applies)
+        wgOverMasqueCard.setArmed(CoreConfig.wgOverMasque(this))
+    }
+
+    /**
+     * Records the WireGuard carrier choice. Takes effect on the next connect,
+     * like every other slot-card switch.
+     *
+     * OFF by default (see [CoreConfig.WG_OVER_MASQUE_PREF]): plain wireguard is
+     * the state every WireGuard build shipped with; ON arms the masque carrier
+     * — wireguard registered through the masque tunnel for a foreign exit.
+     */
+    private fun setWgOverArmed(armed: Boolean) {
+        preferences().edit().putBoolean(CoreConfig.WG_OVER_MASQUE_PREF, armed).apply()
+        if (armed) {
+            ConnectionLog.record(
+                "WireGuard-over-Masque armed: wireguard registers through the masque tunnel for a foreign exit"
+            )
+        } else {
+            ConnectionLog.record(
+                "WireGuard-over-Masque disarmed: plain wireguard, local warp exit"
+            )
+        }
     }
 
     /**
@@ -9456,10 +16407,66 @@ class MainActivity : Activity() {
             setStroke(dp(strokeWidth), stroke)
         }
 
+    /** The only background an icon needs: a circular ripple, no fill. */
+    private fun circleRipple(): android.graphics.drawable.RippleDrawable =
+        android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(Sculpt.withAlpha(palette.muted, 0.20f)),
+            null,
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(android.graphics.Color.WHITE)
+            },
+        )
+
+    /**
+     * The bar's status dot: a 14dp core inside a 28dp halo of the same colour,
+     * as one LayerDrawable so the state code only has to pick a colour.
+     */
+    private fun statusDot(color: Int): android.graphics.drawable.LayerDrawable =
+        android.graphics.drawable.LayerDrawable(arrayOf(
+            roundedBackground(Sculpt.withAlpha(color, 0.28f), 999, android.graphics.Color.TRANSPARENT),
+            roundedBackground(color, 999, android.graphics.Color.TRANSPARENT),
+        )).apply { setLayerInset(1, dp(7), dp(7), dp(7), dp(7)) }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     private fun appVersion(): String =
         packageManager.getPackageInfo(packageName, 0).versionName ?: "Unknown"
+
+    /**
+     * 3.4.85: the Foxy frame, one counter per settings page.
+     *
+     * The light theme draws a real frame around its surfaces, in the ramp
+     * violet → blue → green → amber that the Foxy page uses for its own rows.
+     * The counter lives on the activity and is read as each surface is built,
+     * so the colours vary down a page and start over on the next one.
+     *
+     * In the dark theme [frameAccent] answers null and every call site keeps
+     * the stroke it had — [frameStroke] hands the fallback straight back.
+     */
+    private var frameCursor = 0
+
+    /** The next frame colour, or null when this is the dark theme. */
+    private fun frameAccent(): Int? =
+        if (palette.isLight) palette.frameRamp[frameCursor++ % 4] else null
+
+    /** A settings surface's stroke: the frame colour in Light, [fallback] in Dark. */
+    private fun frameStroke(fallback: Int): Int = frameAccent() ?: fallback
+
+    /**
+     * 3.4.86: the stroke of an INPUT box inside the DNS editor.
+     *
+     * The frame stroke above is right for cards, rows and switches, but on the
+     * DNS Basic and Advance tabs a text box drawn in the same rotating colours
+     * disappeared against the card behind it — the user could not tell where the
+     * field started. Those boxes are plain black in the light theme and keep the
+     * [fallback] they always had in dark, where the frame is not drawn at all.
+     *
+     * Only the DNS input boxes call this; [frameStroke] is untouched, so every
+     * other surface keeps the 3.4.85 frame.
+     */
+    private fun dnsBoxStroke(fallback: Int): Int =
+        if (palette.isLight) 0xFF000000.toInt() else fallback
 
     private fun createSettingsButton(
         text: String,
@@ -9471,11 +16478,15 @@ class MainActivity : Activity() {
     ): TextView = label(text, 15f, textColorOverride ?: INK, TypefaceStyle.MEDIUM).apply {
         gravity = Gravity.CENTER
         setPadding(dp(18), 0, dp(18), 0)
-        background = roundedBackground(backgroundOverride ?: SURFACE_VARIANT, 16, backgroundOverride ?: SURFACE_VARIANT)
+        val buttonFill = backgroundOverride ?: SURFACE_VARIANT
+        // 3.4.85: a pill with an explicit fill (START) keeps its own stroke; every
+        // other one is frameless today, and in the light theme gets a frame.
+        val buttonStroke = backgroundOverride ?: frameStroke(buttonFill)
+        background = roundedBackground(buttonFill, 16, buttonStroke)
         isClickable = true
         isFocusable = true
         contentDescription = text
-        highlightOnFocus(16, backgroundOverride ?: SURFACE_VARIANT, backgroundOverride ?: SURFACE_VARIANT)
+        highlightOnFocus(16, buttonFill, buttonStroke)
         icon?.let {
             setCompoundDrawablesRelativeWithIntrinsicBounds(it, 0, 0, 0)
             compoundDrawablePadding = dp(12)
@@ -9526,19 +16537,20 @@ class MainActivity : Activity() {
     private fun preferences(): SharedPreferences = profiled()
 
     /**
-     * Whether the AI Mode shortcut can act on the selected transport.
+     * The obfuscation profile the sheet shows and the engine applies.
      *
-     * v1.9.7: WoW (GOOL) ONLY. The field reports on the manual endpoint were
-     * unambiguous — 188.114.96.96:890 carried traffic on WoW and never on
-     * MASQUE or WireGuard — and the engine's seed/pin/rotation chase is
-     * built around a forced GOOL peer. On every other transport the chip is
-     * hidden (not pinned-lit): a control that cannot obey is worse than no
-     * control, and the user asked for exactly that.
+     * The fallback is the transport's own default rather than a hardcoded
+     * Balanced: plain WireGuard now defaults to Aggressive, so a getter that
+     * still said Balanced would label the row Balanced while the core ran
+     * Aggressive. Everything else — WoW, MASQUE, MIM — keeps Balanced.
      */
-    private fun obfuscationProfile(): ObfuscationProfile = preferences()
-        .getString(OBFUSCATION_PROFILE, ObfuscationProfile.BALANCED.coreName)
-        ?.let { name -> ObfuscationProfile.entries.firstOrNull { it.coreName == name } }
-        ?: ObfuscationProfile.BALANCED
+    private fun obfuscationProfile(): ObfuscationProfile {
+        val fallback = CoreConfig.defaultObfuscationProfile(savedProtocol().coreName)
+        val name = preferences().getString(OBFUSCATION_PROFILE, fallback)
+        return ObfuscationProfile.entries.firstOrNull { it.coreName == name }
+            ?: ObfuscationProfile.entries.firstOrNull { it.coreName == fallback }
+            ?: ObfuscationProfile.BALANCED
+    }
 
     private fun manualEndpoint(): String? = preferences().getString(MANUAL_ENDPOINT, null)?.takeIf(String::isNotBlank)
 
@@ -9645,10 +16657,37 @@ class MainActivity : Activity() {
     )
 
     private fun savedProtocol(): Protocol {
-        val name = preferences().getString(DEFAULT_PROTOCOL, Protocol.WIREGUARD.coreName)
-        return Protocol.entries.firstOrNull { it.coreName == name && it.androidAvailable } ?: Protocol.WIREGUARD
+        // 3.4.44 (user request): the FIRST-RUN default transport is MASQUE, in
+        // every language. This replaces the 3.4.28 rule that followed the install
+        // language (Lantern for zh/ru) — a user who never picked anything now gets
+        // MASQUE selected AND highlighted on the rail, and the dial connects it
+        // with no prompt. Only the DEFAULT: the moment the user taps a transport
+        // the stored name wins. Existing installs already have the key written,
+        // so they are untouched by this.
+        val fallback = Protocol.MASQUE
+        val name = preferences().getString(DEFAULT_PROTOCOL, fallback.coreName)
+        return Protocol.entries.firstOrNull { it.coreName == name && it.androidAvailable } ?: fallback
     }
 
+
+    /**
+     * The MAIN transport MAIN's dial should connect, or null when the user has
+     * never picked one.
+     *
+     * Deliberately not [savedProtocol]: that one can hold MASTERDNS, because
+     * tapping a DNS card writes it there. This answers the narrower question —
+     * which of the eight rail transports did this user last choose.
+     */
+    private fun lastMainProtocol(): Protocol? {
+        fun fromPref(key: String): Protocol? {
+            val name = preferences().getString(key, "") ?: ""
+            if (name.isBlank()) return null
+            return Protocol.entries.firstOrNull {
+                it.coreName == name && it != Protocol.MASTERDNS && it.androidAvailable
+            }
+        }
+        return fromPref(LAST_MAIN_PROTOCOL) ?: fromPref(DEFAULT_PROTOCOL)
+    }
 
     private fun View.highlightOnFocus(radius: Int, fill: Int, stroke: Int) {
         onFocusChangeListener = View.OnFocusChangeListener { view, focused ->
@@ -9662,7 +16701,7 @@ class MainActivity : Activity() {
      * every existing call site is unchanged.
      */
     private fun createToggleRow(title: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit): LinearLayout =
-        OrbitToggleRow(this, palette, title, subtitle, checked, onToggle)
+        OrbitToggleRow(this, palette, title, subtitle, checked, frameAccent = frameAccent(), onToggle = onToggle)
 
     /** Section caption with a neon tick, for the settings pages. */
     private fun sectionLabel(text: String): View = OrbitSectionHeader(this, palette, text)
@@ -9683,7 +16722,7 @@ class MainActivity : Activity() {
     private fun expandableSection(
         title: String,
         body: (LinearLayout) -> Unit,
-    ): ExpandableSection = expandableSection(title, id = title, body)
+    ): ExpandableSection = expandableSection(title, id = title, body = body)
 
     /**
      * An expandable section, whose open/closed state persists under [id].
@@ -9696,6 +16735,8 @@ class MainActivity : Activity() {
     private fun expandableSection(
         title: String,
         id: String,
+        iconRes: Int? = null,
+        iconSizeDp: Int? = null,
         body: (LinearLayout) -> Unit,
     ): ExpandableSection {
         val key = "section_open_" + sectionId(id)
@@ -9703,6 +16744,8 @@ class MainActivity : Activity() {
             onExpansionChanged = { expanded ->
                 profiled().edit().putBoolean(key, expanded).apply()
             },
+            iconRes = iconRes,
+            iconSizeDp = iconSizeDp,
             body = body,
         ).apply {
             if (profiled().getBoolean(key, false)) setExpanded(true, animate = false)
@@ -9719,7 +16762,13 @@ class MainActivity : Activity() {
         value: String? = null,
         iconRes: Int? = null,
         onClick: () -> Unit,
-    ): OrbitSettingsRow = OrbitSettingsRow(this, palette, title, value, iconRes = iconRes, onClick = onClick)
+    ): OrbitSettingsRow = OrbitSettingsRow(
+        this, palette, title, value,
+        iconRes = iconRes,
+        // 3.4.85: the light theme frames every settings row, one accent at a time.
+        frameAccent = frameAccent(),
+        onClick = onClick,
+    )
 
     private fun logLevel(): LogLevel = preferences()
         .getString(LOG_LEVEL, LogLevel.INFO.coreName)
@@ -9784,11 +16833,29 @@ class MainActivity : Activity() {
     private fun socksPort(): Int =
         if (TunnelStatus.isActive() && TorManager.isTorActive) {
             TorManager.FRONT_SOCKS_PORT
+        } else if (TunnelStatus.isActive() &&
+            selectedProtocol == Protocol.LANTERN && LanternEngine.isRunning
+        ) {
+            LanternEngine.SOCKS_PORT
         } else if (TunnelStatus.isActive() && com.msnguard.vpn.foxy.FoxyTunnel.isRunning) {
             // FOXY's listener is its own 1830 — the aether default below is a
             // closed socket on this transport, so every reachability probe was
             // refused instantly and the gate read a working tunnel as dead.
             com.msnguard.vpn.foxy.FoxyTunnel.SOCKS_PORT
+        } else if (TunnelStatus.isActive() && SlipNetEngine.isRunning) {
+            // 3.4.51: SlipNet's engines sit behind the local SOCKS5 front, and
+            // that front is what Hev dials — the engine's own port is raw (or a
+            // SOCKS5 with no front when SSH owns the chain).
+            SlipNetEngine.BRIDGE_PORT
+        } else if (TunnelStatus.isActive() && MasterDnsEngine.isRunning) {
+            // 3.4.31: MASTERDNS's listener is the Go engine's own port (10886
+            // since 3.4.75, or the user's bind in proxy mode) — the
+            // aether default below is a closed socket on this transport, so
+            // the verify gate's every probe was refused with ECONNREFUSED and
+            // it tore down a WORKING tunnel after 15 attempts (the field log
+            // shows the engine happily carrying Telegram CONNECTs while the
+            // gate failed to reach 1819). Same shape and same fix as Foxy.
+            MasterDnsEngine.PORT
         } else if (TunnelStatus.isActive() && WarpExitManager.isRunning) {
             // Exit mode has two listeners: BadVPN's udpgw front for DNS/UDP, or
             // Xray's SOCKS directly for Hev/Zeptun. Probing Aether's 1819 here
@@ -9873,14 +16940,20 @@ class MainActivity : Activity() {
         // are built from `Protocol.entries`, so this list decides what a first-time
         // user reaches for — and the first cell is what most of them will tap.
         //
-        // WireGuard leads on purpose: it is the cheapest handshake of the six and it
-        // either works immediately or fails immediately, which is the right first
-        // move for a user who does not know what any of these words mean. MASQUE
-        // follows because it survives the carriers WireGuard is blocked on, and the
-        // one-time Auto Scan ([AUTO_SCAN_LADDER]) walks them in exactly this order.
-        WIREGUARD("WireGuard", "wireguard", "WireGuard tunnel", true),
+        // 3.4.24 (user request): MASQUE now leads the rail — WireGuard second.
+        // Nothing else moves: the slot cards bind to the SELECTED protocol, not
+        // to a position, so the MiM card still appears under MASQUE and the
+        // WireGuard-over-Masque card under WireGuard wherever they sit. The
+        // persisted protocol pref stores the core NAME ("wireguard"/"masque"),
+        // not an index, so existing users keep their selection across the swap.
         MASQUE("MASQUE", "masque", "HTTP/3 or HTTP/2 tunnel", true),
+        WIREGUARD("WireGuard", "wireguard", "WireGuard tunnel", true),
         WARP_IN_WARP("WARP-on-WARP", "gool", "Double-layer tunnel", true),
+
+        /** Public Lantern servers via Radiance; MSN-GUARD owns the Android TUN.
+         *  v3.2.26: sits 4th so the 2×4 rail reads WireGuard · MASQUE · WoW ·
+         *  Lantern on row one — the order the user asked for. */
+        LANTERN("Lantern", "lantern", "Public Lantern servers; automatic selection", true),
         PSIPHON("Psiphon", "psiphon", "Anti-censorship tunnel", true),
         TOR("Tor", "tor", "Onion routing; slowest but hardest to block", true),
 
@@ -9891,7 +16964,7 @@ class MainActivity : Activity() {
          * on the name before touching NativeCore. Its sign-in lives on its own
          * Settings page (email + password + emailed verification code) and the
          * data path is an app-local SOCKS listener fed into the existing
-         * TunEngine — Warp Setting, Identity Vault and Auto Scan do not apply.
+         * TunEngine — Warp Setting and the Identity Vault do not apply.
          */
         FOXY("Foxy", "foxy", "Firefox-account VPN via Fastly HTTP/2", true),
 
@@ -9902,7 +16975,17 @@ class MainActivity : Activity() {
          * started for SHARD. The service branches on it before touching
          * NativeCore, the same way the Psiphon and Tor names do.
          */
-        SHARD("SHARD", "shard", "Public nodes, auto-selected; no setup", true);
+        SHARD("SHARD", "shard", "Public nodes, auto-selected; no setup", true),
+
+        /**
+         * TCP through DNS TXT queries — survives networks where every other
+         * transport is blocked (3.4.31). Its config lives on the DNS page; the
+         * connect reads the selected config from there.
+         *
+         * Like SHARD/FOXY the Rust core is never started: the service branches
+         * on the name, boots the Go DNS engine, and drives the TUN through Hev.
+         */
+        MASTERDNS("MasterDNS", "masterdns", "TCP over DNS; needs your own server", true);
 
         val label: String get() = Strings.t(enLabel)
         val description: String get() = Strings.t(enDescription)
@@ -10016,6 +17099,141 @@ class MainActivity : Activity() {
     }
 
     /**
+     * The Lantern DNS region (3.3.3), the user's manual override of the
+     * radio-based detection. NOT cosmetic: the coreName is stored in the pref
+     * and LanternEngine maps it to the locale string Radiance starts with —
+     * which is what selects the direct-path DNS (AliDNS / Yandex / Quad9).
+     * The three families are everything the reference project defines
+     * (verified: no Europe/America/Asia variants exist), so these four
+     * choices — Iran default, Auto = the 3.3.2 detection — are the complete,
+     * honest list.
+     */
+    private enum class LanternDnsRegion(val enLabel: String, val coreName: String, val enDescription: String) {
+        IRAN("Iran", "iran", "The DNS at 223.5.5.5 withstands Iranian filtering and DPI; the default"),
+        AUTO("Auto (SIM detection)", "auto", "In Iran from the SIM or network country; abroad the device locale, like the reference app"),
+        RUSSIA("Russia (Yandex DNS)", "russia", "Yandex 77.88.8.8 — the reference's Russian-carrier DNS"),
+        INTERNATIONAL("International (Quad9)", "international", "Quad9 9.9.9.9 DoH — for use outside Iran; Iranian DPI resets it");
+
+        val label: String get() = Strings.t(enLabel)
+        val description: String get() = Strings.t(enDescription)
+    }
+
+    /** The chosen [LanternDnsRegion]; falls back to IRAN for unknown values. */
+    private fun lanternDnsChoice(): LanternDnsRegion =
+        LanternDnsRegion.entries.firstOrNull { it.coreName == CoreConfig.lanternDnsRegion(this) }
+            ?: LanternDnsRegion.IRAN
+
+    /**
+     * The Lantern SERVER POOL the user draws from (3.3.7). IRAN is the
+     * default and must stay it: the sidecar presents no country identity, so
+     * Lantern geo-serves the pinned IR pool — the 3x Frankfurt + 1x
+     * Amsterdam tracks the field logs proved fast; the 3.2.49 global draw was
+     * slower on the user's line. GLOBAL presents a non-IR identity
+     * (RADIANCE_COUNTRY → x-lantern-client-country) and draws the worldwide
+     * free pool instead. Applies at the next connect, like the DNS region.
+     */
+    private enum class LanternPool(val enLabel: String, val coreName: String, val enDescription: String) {
+        IRAN("Iran", "iran", "Lantern's Iran pool — 3x Frankfurt + 1x Amsterdam; the fast servers for Iranian lines"),
+        GLOBAL("Global", "global", "The worldwide free pool (Milan, Ashburn, and more); more locations but slower on Iranian lines");
+
+        val label: String get() = Strings.t(enLabel)
+        val description: String get() = Strings.t(enDescription)
+    }
+
+    /** The chosen [LanternPool]; falls back to IRAN for unknown values. */
+    private fun lanternPoolChoice(): LanternPool =
+        LanternPool.entries.firstOrNull { it.coreName == CoreConfig.lanternPool(this) }
+            ?: LanternPool.IRAN
+
+    /**
+     * The pool chooser. Persisting the choice alone changes nothing running:
+     * RADIANCE_POOL is read when the sidecar process starts, so the switch
+     * lands on the next connect (and the next offline picker boot).
+     *
+     * MSN 3.4.12: the switch is no longer cosmetic mid-session. The stored
+     * preference still rules the next boot, but a LIVE session now (1)
+     * evicts the other pool's servers from the running manager via /pool so
+     * the picker stops showing them, and (2) restarts the engine when the
+     * tunnel is up — RADIANCE_POOL only applies at sidecar boot, and without
+     * the restart the old pool's filter would keep shaping the tunnel (the
+     * 3.4.11 field report: Global picked, the four Iran rows never left).
+     */
+    private fun chooseLanternPool(after: (() -> Unit)? = null) = showChoiceSheet(
+        title = Strings.t("Server pool"),
+        subtitle = Strings.t("Which server pool Lantern draws from · applies next connection"),
+        options = LanternPool.entries.toList(),
+        selected = lanternPoolChoice(),
+        label = { it.label },
+        description = { it.description },
+    ) { chosen ->
+        val previous = lanternPoolChoice()
+        preferences().edit().putString(CoreConfig.LANTERN_POOL, chosen.coreName).apply()
+        ConnectionLog.record("Lantern server pool set to ${chosen.coreName} (next connect)")
+        if (chosen != previous) {
+            // Evict the other pool's rows from the live manager so the very
+            // next picker refresh (same settings screen) shows the truth.
+            val switchErr = LanternEngine.switchServerPool(chosen.coreName)
+            if (switchErr != null) {
+                ConnectionLog.record("Lantern: server pool switch failed: $switchErr")
+            }
+            lanternServersCache = emptyList() // the snapshot behind the old rows is stale
+            if (TunnelStatus.isActive()) {
+                // RADIANCE_POOL only applies at sidecar boot: restart the
+                // engine on the new pool now rather than hinting the next
+                // connect. Reconnect uses the same proven connect path (VPN
+                // consent already granted for this session).
+                ConnectionLog.record("Lantern: restarting the engine for pool ${chosen.coreName}")
+                startService(Intent(this, MsnGuardVpnService::class.java)
+                    .setAction(MsnGuardVpnService.ACTION_RECONNECT))
+            } else {
+                // 3.4.13 field log 3.4.12: with NO tunnel up, the list-only
+                // sidecar is still running on the OLD pool's env — a fresh
+                // draw of the new pool (e.g. the worldwide sample after a
+                // switch to Global) is rejected by the still-armed old pin
+                // (SR-REJECT), /pool has nothing left to keep, and the
+                // Server sheet opens EMPTY. Kill the list-only sidecar
+                // here; the prefetch below re-boots it on the new pool's
+                // env right away so the next picker open is instant.
+                ConnectionLog.record("Lantern: pool changed offline — restarting the list-only sidecar on the new pool")
+                LanternEngine.stopIdleListOnly()
+                // Prefetch: boot the sidecar on the NEW pool and pull the
+                // fresh list now, in the background. When the user then
+                // opens the Server sheet it answers from the ready manager
+                // (no empty-state round trip), and the parse rebuilds the
+                // cache the sheet reads.
+                Thread {
+                    val booted = runCatching {
+                        LanternEngine.ensureSidecar(this@MainActivity)
+                    }.getOrDefault(false)
+                    if (booted) {
+                        // Silent bounded wait (NO dialog — the user is in
+                        // Settings, not waiting on a picker): same
+                        // non-empty-list gate as awaitLanternServerConfig,
+                        // without its progress sheet.
+                        var snapshot = LanternEngine.serversSnapshot(timeoutMs = 5_000)
+                        val deadline = System.currentTimeMillis() + 45_000L
+                        while (System.currentTimeMillis() < deadline) {
+                            val count = snapshot?.optJSONArray("servers")?.length() ?: 0
+                            if (count > 0) break
+                            Thread.sleep(1_500L)
+                            snapshot = LanternEngine.serversSnapshot(timeoutMs = 3_000)
+                        }
+                        if (snapshot != null && (snapshot.optJSONArray("servers")?.length() ?: 0) > 0) {
+                            parseLanternSnapshot(snapshot, trustCurrent = true)
+                            ConnectionLog.record(
+                                "Lantern: ${lanternServersCache.size} servers pre-fetched for pool ${chosen.coreName}"
+                            )
+                        } else {
+                            ConnectionLog.record("Lantern: pool prefetch returned no list yet")
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }
+        after?.invoke()
+    }
+
+    /**
      * How the chain picks the WARP transport that carries Psiphon.
      *
      * AUTO is the default and should stay it: it tries MASQUE, then WireGuard, then
@@ -10053,10 +17271,28 @@ class MainActivity : Activity() {
     private enum class TypefaceStyle { REGULAR, MEDIUM }
 
     private companion object {
+        /**
+         * 3.4.58: the sheet the + menu's third entry downloads. One place, so
+         * moving it is a one-line change.
+         */
+        const val WEB_SHEET_URL = "https://mbm110.github.io/hello/configs.txt"
+
+        /**
+         * 3.4.58: marks that the carried profile has had its one attempt. The
+         * key is new in this build on purpose: an update keeps the pref file,
+         * so installs that predate 3.4.58 are seeded too, while a deleted
+         * profile never returns.
+         */
+        const val CARRY_FLAG = "profile_carrier_seeded"
+
         const val VPN_REQUEST = 100
         const val NOTIFICATION_PERMISSION_REQUEST = 101
         const val BACKUP_EXPORT_REQUEST = 102
         const val BACKUP_IMPORT_REQUEST = 103
+        /** SAF picker for a MasterDNS resolver-list TXT (3.4.31). */
+        const val MASTERDNS_IMPORT_REQUEST = 104
+        /** SAF picker for an SSH private key (3.4.51, SlipNet's Import Key File). */
+        const val MASTERDNS_KEY_IMPORT_REQUEST = 105
 
         /**
          * One page to fetch for the "does it actually work" test on the DNS
@@ -10094,6 +17330,21 @@ class MainActivity : Activity() {
          */
         const val VERIFY_TIMEOUT_MS = 18_000L
         /**
+         * 3.4.71: how often a DNS connect asks its own listener for a TCP accept.
+         *
+         * WhiteDNS's cadence, taken as the rule: half a second, and no deadline.
+         * The listener coming up late is the normal case here — the engine is
+         * still scanning resolvers — so a give-up time is exactly the bug this
+         * build removes.
+         */
+        const val DNS_LISTENER_POLL_MS = 500L
+        /** One accept test's connect timeout; a live local listener answers at once. */
+        const val DNS_LISTENER_TIMEOUT_MS = 800L
+        /** After this long of silence the log says so once — and keeps waiting. */
+        const val DNS_LISTENER_NOTE_MS = 10_000L
+        /** 3.4.71: the scan line is repainted at most this often, like the editor's scan. */
+        const val DNS_SCAN_REFRESH_MS = 250L
+        /**
          * Verification budget while Tor carries the traffic.
          *
          * Sized against the worst-case sweep, not against a guess: four probe
@@ -10105,6 +17356,28 @@ class MainActivity : Activity() {
          */
         const val TOR_VERIFY_TIMEOUT_MS = 60_000L
         const val VERIFY_RETRY_DELAY_MS = 1_200L
+        /**
+         * Extra patience per refused probe while the native core is between
+         * cycles of its own reconnect loop (see the gate loop for why a refused
+         * listener during a live core is a cycle, not a death). One WG reconnect
+         * cycle is 12–16s (dataplane validate + retry); a WoW cycle with an
+         * endpoint rescan can run 30s+, and the 3.2.0 field log needed ~95s of
+         * core hunting across 5 endpoint pairs before a stable IPv6 pair
+         * carried traffic.
+         */
+        const val VERIFY_RECONNECT_EXTENSION_MS = 20_000L
+        /**
+         * Cap on those extensions, so a truly stuck core still fails honestly
+         * instead of parking the dial on "Verifying" forever. 3.3.4, the
+         * user's call after the 3.3.3 field log watched 8/8 fire on WireGuard:
+         * 4 × 20s = 80s of patience on top of the base budget — the connect
+         * either lands inside it or the gate gives up and the two-strike
+         * eviction (failFakeConnection → consecutiveFakeWireguard ≥ 2 →
+         * fresh scan) takes over sooner. Trade-off, stated plainly: a core
+         * whose own rescan needs more than ~80s now surfaces as a handshake-
+         * without-traffic failure instead of a long green-in-waiting.
+         */
+        const val VERIFY_RECONNECT_EXTENSIONS = 4
         /**
          * Grace period after the dial goes green before the core's own byte
          * counters are checked. 12s is past the point where a working tunnel has
@@ -10246,6 +17519,24 @@ class MainActivity : Activity() {
         const val IP_POST_TEARDOWN_DELAY_MS = 1_200L
         const val SETTINGS = "settings"
         const val DEFAULT_SCAN = "default_scan"
+
+        // MSN 3.4.20: the coffee popup's state machine. Plain preferences, no
+        // background machinery (EXIT-STOP). UNDECIDED + no due date = first
+        // launch after a fresh install; LATER carries the 7-day re-arm
+        // timestamp; NEVER is permanent until the app data is cleared.
+        const val COFFEE_POPUP_STATE = "coffee_popup_state"
+        const val COFFEE_POPUP_DUE_AT = "coffee_popup_due_at"
+
+        /**
+         * 3.4.60: one-shot flag for the DNS introduction popup. A NEW key on
+         * purpose — absent means "not shown yet", so an upgraded install and a
+         * fresh one both see it once, and it is entirely independent of the
+         * coffee popup's state.
+         */
+        const val DNS_INTRO_POPUP_SEEN = "dns_intro_popup_seen"
+        const val COFFEE_POPUP_UNDECIDED = 0
+        const val COFFEE_POPUP_LATER = 1
+        const val COFFEE_POPUP_NEVER = 2
         const val DEFAULT_SCAN_MODE = "default_scan_mode"
         const val ENDPOINT_DISCOVERY = "endpoint_discovery"
         const val DEFAULT_MASQUE_TRANSPORT = "default_masque_transport"
@@ -10274,63 +17565,29 @@ class MainActivity : Activity() {
          * configuration. An explicit choice by the user always wins over this: the
          * key is written on every toggle, so "off" persists.
          */
-        // Off by default. With it on, selecting Psiphon silently meant
-        // Psiphon-over-WARP, which on a fresh Iranian install needs an identity
-        // the carrier has blocked — so the one independent transport was
-        // chained to the one transport that cannot bootstrap, and it failed
-        // together with it. "Psiphon" now means Psiphon, alone and independent.
-        //
-        // The chain is still one switch away for anyone who needs it, and an
-        // explicit choice is remembered either way — this only sets the default
-        // for a user who has not expressed one.
-        const val CHAIN_ARMED_DEFAULT = false
+        // On by default again as of 3.4.69, with the outer ladder now led by
+        // MASQUE. The earlier "off" was there because the chain used to start on
+        // WireGuard: on a fresh Iranian install that meant Psiphon was chained to
+        // the one transport the carrier had already broken, so it failed as a
+        // pair. MASQUE-first gives the chain a rung that gets through, so
+        // selecting Psiphon now means the working pair on the first tap — the
+        // one-click rule this app is built around — and the simple, unchained
+        // Psiphon stays one switch away. An explicit choice is still remembered:
+        // the key is written on every toggle, so "off" persists.
+        const val CHAIN_ARMED_DEFAULT = true
 
         const val DEFAULT_PROTOCOL = "default_protocol"
 
         /**
-         * Latch: the one-time Auto Scan has already found a transport that works.
+         * The last MAIN transport the user picked.
          *
-         * Set only when a rung actually carried verified traffic. A ladder that ran
-         * out of rungs deliberately leaves this unset — the usual cause of "nothing
-         * connected" is a phone with no data at all, and holding a permanent verdict
-         * from that moment would deny the scan to the network where it would have
-         * worked.
-         *
-         * Learned state, not a choice: listed in SettingsBackup's TRANSIENT_KEYS so a
-         * backup cannot carry one device's answer onto another carrier.
+         * DEFAULT_PROTOCOL is not enough: tapping a DNS card writes MASTERDNS
+         * into it, so the rail's own choice is overwritten by the card. This key
+         * is written only by a non-DNS pick, which is what MAIN's dial falls back
+         * to when a DNS card is the selected transport.
          */
-        const val AUTO_SCAN_DONE = "auto_scan_done"
+        const val LAST_MAIN_PROTOCOL = "last_main_protocol"
 
-        /**
-         * The transports the Auto Scan is allowed to try, in order.
-         *
-         * Psiphon and Tor are absent by instruction: both are deliberate choices with
-         * their own costs (an account-free anti-censorship stack and a three-hop
-         * onion circuit), and moving a user onto them behind their back is not the
-         * same favour as moving them between WARP transports. SHARD is last because
-         * it is the only rung whose exit is a public node.
-         *
-         * The ladder is only entered when the transport that FAILED is itself on it —
-         * a user who picked Tor and lost it gets their failure reported, not a silent
-         * switch to something else.
-         */
-        val AUTO_SCAN_LADDER = listOf(
-            Protocol.WIREGUARD,
-            Protocol.MASQUE,
-            Protocol.WARP_IN_WARP,
-            Protocol.SHARD,
-        )
-
-        /**
-         * Gap between abandoning one rung and dialling the next.
-         *
-         * The service clears its own re-entrancy guard (`connected`) BEFORE
-         * stopTunnel() has finished unwinding, so a connect issued the instant a
-         * failure arrives races that teardown: on the tun2socks rungs the old TUN is
-         * still open, and the new session either loses its establish() or is torn
-         * down by the tail of the old one.
-         */
-        const val AUTO_SCAN_HANDOVER_MS = 1_500L
         const val LOG_LEVEL = "log_level"
         const val PERF_PROFILE = "perf_profile"
         const val H2_FRAGMENTATION = "h2_fragmentation"

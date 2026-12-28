@@ -191,6 +191,8 @@ private class PsiphonStrategy(
 
 class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.HostService {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+    /** Serializes Lantern's TUN/Hev start and stop transitions. */
+    private val lanternLifecycleLock = Any()
 
     /**
      * The exit-country geo verdict gets its own thread, NOT [worker].
@@ -217,6 +219,23 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
     private var socksListenerPortForWatchdog: Int? = null
 
     /**
+     * 3.4.75: true while a DNS session in VPN mode is carried by tun2proxy.
+     *
+     * The watchdog has to check that engine and only that engine: SlipNet keeps
+     * Hev, and a session that started before this flag was set (or one that
+     * never reached the routing step) must not be called dead for a process
+     * that was never part of it.
+     */
+    @Volatile private var dnsTunnelIsTun2Proxy = false
+
+    /** Ticks since the watchdog started; only non-DNS sessions consume it. */
+    @Volatile private var watchdogTick = 0
+
+    /** Proxy-mode DNS restart: current delay, doubling, and an arming latch. */
+    @Volatile private var dnsRestartDelayMs = 0L
+    @Volatile private var dnsRestartArmed = false
+
+    /**
      * Set when aether's listener had not come up before [waitForSocksReady]'s
      * deadline while the job was still alive. That is a slow scan, not a
      * failure, and the moment the listener finally answers the watchdog has to
@@ -226,6 +245,13 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
     private val socksConnectPending = AtomicBoolean(false)
 
     private var tun: ParcelFileDescriptor? = null
+        set(value) {
+            field = value
+            // The real moment Android got the interface: every transport ends
+            // `Builder…establish()` with an assignment to this field, so it is
+            // the one place that sees establish() for all eight methods.
+            if (value != null) TunnelDiagnostics.onTunEstablished()
+        }
     private var lastTrafficSampleMs = 0L
     private var currentTx = 0L
     private var currentRx = 0L
@@ -338,9 +364,27 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
      */
     private var currentCountry = ""
 
+    /**
+     * ISO code of the session's exit (e.g. "IR", "NL") for the notification's
+     * "METHOD-ISO" subtitle. Set from any of: the core's exit_ip event, Psiphon's
+     * region report, the activity's geo lookup, or [scheduleExitLabelProbe]'s
+     * probe through the tunnel itself.
+     */
+    @Volatile private var currentCountryIso = ""
+
     /** Last progress value published, so a repost can reuse it. */
     @Volatile
     private var connectProgress = -1
+
+    /**
+     * Real connect steps for the active transport (0 while idle, or for Tor
+     * which reports a continuous percentage). Drives the "· 2/5" suffix on
+     * the main screen's connecting line.
+     */
+    @Volatile private var connectStepsTotal = 0
+
+    /** Last CONNECTING detail text, so percent-only reposts keep it on screen. */
+    @Volatile private var lastConnectingDetail: String? = null
 
     /** Polls [TorManager.progress] while Tor bootstraps. */
     private var torProgressTask: java.util.concurrent.ScheduledFuture<*>? = null
@@ -436,6 +480,14 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
     private var sessionExitCountry: String? = null
 
     /**
+     * Adaptive engine (P0, observe-only): the network the current session
+     * started on, latched in startTunnel like [sessionExitCountry] so a late
+     * verdict is always attributed to the network that produced it.
+     */
+    @Volatile
+    private var adaptiveNet = com.msnguard.vpn.adaptive.NetKey.Net("unknown", "unknown", 0L)
+
+    /**
      * Did this session raise the SHARD listener used for identity provisioning?
      *
      * Set by [provisionIdentityThroughShard] when it started xray itself, and
@@ -494,6 +546,15 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
      * one.
      */
     private val AI_COUNTRIES = listOf("GB", "US", "IT")
+
+    /**
+     * The country codes the seed walk / rotation budget query RemotePolicy for.
+     * Phase 1 made the chase TARGETED: a chosen exit country seeds and verifies
+     * only that code. With no country set the chase is disabled anyway, so the
+     * fallback (the retired AI set) is never consulted in that case.
+     */
+    private fun exitCountryTargets(): List<String> =
+        sessionExitCountry?.let { listOf(it) } ?: AI_COUNTRIES
 
     /** Guards against a second exit-country evaluation in one session. */
     @Volatile
@@ -628,6 +689,11 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
     private var warpTrafficTask: java.util.concurrent.ScheduledFuture<*>? = null
     /** 2.3.15: counts [startWarpTrafficPolling] ticks to emit a per-minute diagnostic. */
     private var warpStatsTick = 0
+
+    /** 3.3.1 Lantern traffic-poller diagnostics; see startLanternTrafficPolling. */
+    private var lanternStatsTick = 0
+    private var lanternStatsSamples = 0L
+    private var lanternStatsSkipped = 0
     private var ladderIndex = 0
     private var ladderAttempts = 0
     private var ladderTimer: ScheduledFuture<*>? = null
@@ -882,6 +948,14 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         const val ACTION_PAUSE = "com.msnguard.vpn.PAUSE"
         const val ACTION_RECONNECT = "com.msnguard.vpn.RECONNECT"
         const val ACTION_NOTIFICATION_HEALTH = "com.msnguard.vpn.NOTIFICATION_HEALTH"
+        // The UI's verification gate reports its phase so the notification row
+        // and the screen never disagree (the row must not say Connected while
+        // the dial is still on Connecting/Verifying).
+        const val ACTION_VERIFY_STATE = "com.msnguard.vpn.VERIFY_STATE"
+        const val EXTRA_VERIFY_PHASE = "verify_phase"
+        const val VERIFY_PHASE_VERIFYING = "verifying"
+        const val VERIFY_PHASE_CONNECTED = "connected"
+        const val VERIFY_PHASE_ABANDONED = "abandoned"
         const val ACTION_RESET_IDENTITIES = "com.msnguard.vpn.RESET_IDENTITIES"
         const val ACTION_STATUS = "com.msnguard.vpn.STATUS"
         const val EXTRA_CONFIG = "config"
@@ -930,6 +1004,13 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
          * happens is worse than no progress bar.
          */
         const val EXTRA_PROGRESS = "progress"
+
+        /**
+         * Total connect steps for the "n/N" counter on the main screen's
+         * status line. 0 = this transport reports continuous progress only
+         * (Tor), so no step counter is shown.
+         */
+        const val EXTRA_STEPS = "steps"
 
         /**
          * Accent used for the notification's icon tint and header text.
@@ -1028,8 +1109,22 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
          */
         private const val NATIVE_STRIKES_BEFORE_RECONNECT = 2
 
-        /** How often the liveness watchdog checks an established tunnel. */
-        private const val WATCHDOG_INTERVAL_S = 30L
+        /**
+         * How often the liveness watchdog checks an established tunnel.
+         *
+         * 3.4.75 (work 4): 1 s, as WhiteDNS checks its DNS session. Every other
+         * transport keeps its own 30 s cadence through [WATCHDOG_SLOW_EVERY] —
+         * a shared scheduler must not multiply SHARD's or Lantern's probes by
+         * thirty just because this path needs a fast tick.
+         */
+        private const val WATCHDOG_INTERVAL_S = 1L
+
+        /** Ticks between two checks of a non-DNS session: 30 × 1 s = the old 30 s. */
+        private const val WATCHDOG_SLOW_EVERY = 30
+
+        /** Proxy-mode DNS restart backoff: 2 s doubling to 30 s. */
+        private const val DNS_RESTART_MIN_MS = 2_000L
+        private const val DNS_RESTART_MAX_MS = 30_000L
 
         /** Auto-reconnect backoff in seconds; the last entry repeats forever. */
         private val RECONNECT_BACKOFF_S = longArrayOf(5, 15, 30, 60, 120)
@@ -1067,6 +1162,25 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         // cheap and the loop exits the instant the listener answers.
         private const val SOCKS_READY_TIMEOUT_MS = 180_000L
         private const val SOCKS_READY_PROBE_MS = 2_000
+
+        /**
+         * 3.4.59: how long the DNS proxy path waits for its published port to
+         * answer a real SOCKS5 greeting. The engine has just started and the
+         * front's accept loop is on a fresh thread, so a few hundred ms of
+         * grace is normal; anything beyond this is a broken session and must
+         * fail rather than show green.
+         */
+        private const val DNS_PROXY_READY_BUDGET_MS = 10_000L
+
+        /** 3.4.75 (work 8): one TCP accept decides the proxy is up. */
+        private const val TCP_READY_PROBE_MS = 300
+
+
+        /**
+         * 3.4.87: how often the proxy connect looks at the scan while it waits.
+         * A cadence, not a budget — there is deliberately no deadline above it.
+         */
+        private const val DNS_SCAN_GATE_POLL_MS = 200L
         private const val SOCKS_READY_POLL_MS = 500L
         // The watchdog's liveness probe for the aether SOCKS listener. Short: it
         // runs every 30 s on a live tunnel and only has to distinguish "the
@@ -1106,6 +1220,13 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
          * protocol name it actually understands.
          */
         const val CHAIN_PROTOCOL_MARKER = "PSIPHON-OVER-WARP"
+
+        /**
+         * 3.4.31: which MasterDNS config the next connect uses. Written by the
+         * DNS page when the user picks a card; read by [startMasterDnsTunnel].
+         * Profiled like every user choice — Profile B's selection is its own.
+         */
+        const val MASTERDNS_ACTIVE_CONFIG = "masterdns_active_config"
 
         /**
          * Sentinel for "the identity decision is still pending".
@@ -1288,6 +1409,7 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         // is still empty and any decision would be a guess. See
         // scheduleLadderAttribution() for the deferred, evidence-based version.
         scheduleLadderAttribution()
+        publishProgress(65) // upstream Psiphon tunnel ready; TUN bridging next
 
         val port = activeSocksPort
         if (port <= 0) {
@@ -1453,6 +1575,7 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         // change the user can see.
         if (currentCountry != exitedIn) {
             currentCountry = exitedIn
+            currentCountryIso = region.trim().uppercase()
             repostNotification()
         }
     }
@@ -1903,6 +2026,7 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
             // onConnected() starts the Rust core to bridge TUN → SOCKS.
             tunnel.startTunneling(serverEntries)
             ConnectionLog.record("Psiphon tunnel starting...")
+            publishProgress(35) // this rung's tunnel is starting
             armLadderTimer()
         } catch (e: Exception) {
             ConnectionLog.record("Psiphon start failed: ${e.message}")
@@ -2385,6 +2509,18 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         // Arm the ECH fallback roster: cached results are reused for
         // MAX_AGE_MS, a probe cycle only refreshes on a daemon thread.
         EchEndpointRoster.maybeProbe(applicationContext)
+        // startForeground contract for REDELIVERED intents: after Android kills
+        // the process, START_REDELIVER_INTENT re-delivers the LAST intent. If
+        // that is not ACTION_CONNECT (a health probe, a pause…), no code path
+        // below ever calls startForeground for the restarted service → crash
+        // with ForegroundServiceDidNotStartInTimeException. Only the redelivery
+        // flag is handled here on purpose: normal in-process action sends must
+        // not promote the service to foreground (v3.2.27 audit).
+        if ((flags and android.app.Service.START_FLAG_REDELIVERY) != 0 &&
+            intent?.action != ACTION_CONNECT
+        ) {
+            startAsForeground()
+        }
         when (intent?.action) {
             ACTION_CONNECT -> intent.getStringExtra(EXTRA_CONFIG)?.let { config ->
                 // A fresh user-initiated connect clears both the "user switched it
@@ -2527,6 +2663,27 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
                 // not overwrite a country Psiphon already gave us.
                 intent.getStringExtra(EXTRA_NOTIFICATION_COUNTRY)?.takeIf { it.isNotBlank() }
                     ?.let { if (currentCountry.isBlank()) currentCountry = it }
+                intent.getStringExtra(EXTRA_NOTIFICATION_COUNTRY)?.takeIf { it.isNotBlank() }
+                    ?.let { if (currentCountryIso.isBlank()) currentCountryIso = it.trim().uppercase() }
+                repostNotification()
+            }
+            ACTION_VERIFY_STATE -> {
+                // The activity's verification gate is the authority on when
+                // the SCREEN calls it connected; the row follows it. Abandoned
+                // (the activity died mid-verify, app swiped away) falls back
+                // to the service's own handshake edge so the row is never
+                // stuck on "Connecting…" over a live tunnel with no UI.
+                when (intent.getStringExtra(EXTRA_VERIFY_PHASE)) {
+                    VERIFY_PHASE_VERIFYING -> {
+                        TunnelStatus.uiVerifying = true
+                        TunnelStatus.sessionVerified = false
+                    }
+                    VERIFY_PHASE_CONNECTED -> {
+                        TunnelStatus.uiVerifying = false
+                        TunnelStatus.sessionVerified = true
+                    }
+                    VERIFY_PHASE_ABANDONED -> TunnelStatus.uiVerifying = false
+                }
                 repostNotification()
             }
             ACTION_RESET_IDENTITIES -> {
@@ -2560,6 +2717,11 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
         // site, unlike the process-killing rejection the v1.9.3 crash had.
         exitGeoExecutor.shutdownNow()
         worker.shutdownNow()
+        // List-only sidecar from the offline server picker: if no Lantern
+        // tunnel ever went live, the bare Radiance process must not outlive
+        // the service. Guarded by tunnelAttemptActive/running inside the
+        // engine, so a real Lantern session is never touched here.
+        LanternEngine.stopIdleListOnly()
         super.onDestroy()
     }
 
@@ -2735,12 +2897,36 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
                         // with no activity alive — the rotation is the service's
                         // job, not the card's.
                         evaluateExitCountry(ip)
+                        // Notification label: resolve the exit country HERE as
+                        // well, not only from the activity. A tile connect with
+                        // the app closed (or a slow activity lookup) used to leave
+                        // currentCountry blank for the whole session, so the
+                        // notification row never named the country. Psiphon
+                        // reports its own region via onConnectedServerRegion;
+                        // this covers the WARP/MASQUE/Tor/Lantern/Foxy family.
+                        if (currentCountry.isBlank()) {
+                            val labelGeneration = sessionGeneration
+                            runCatching {
+                                exitGeoExecutor.execute {
+                                    if (labelGeneration != sessionGeneration) return@execute
+                                    val actual = ExitGeo.countryOf(ip)
+                                    if (labelGeneration != sessionGeneration) return@execute
+                                    if (!actual.isNullOrBlank() && currentCountryIso.isBlank()) {
+                                        currentCountryIso = actual
+                                        currentCountry = PsiphonRegions.name(actual)
+                                        ConnectionLog.record("Exit country: $currentCountry ($actual)")
+                                        repostNotification()
+                                    }
+                                }
+                            }
+                        }
                         repostNotification()
                     }
                 }
                 "log" -> {
                     val message = event.getString("message")
                     ConnectionLog.record(message)
+                    reportCoreConnectMilestone(message)
                 }
             }
         } catch (e: Exception) {
@@ -2768,10 +2954,10 @@ class MsnGuardVpnService : VpnService(), NativeCore.CoreCallback, PsiphonTunnel.
      * link rather than looping back into our own TUN.
      *
      * The outer leg walks [CoreConfig.CHAIN_OUTER_LADDER] — MASQUE, then WireGuard,
-     * then WoW — until one comes up, because which of them a carrier allows varies:
-     * Hamrah-e-Aval has never carried WireGuard, while other SIMs connect on it
-     * instantly. The winning rung is remembered per device, so the cost of finding
-     * it is paid once rather than on every connect.
+     * then WoW (3.4.69) — until one comes up, because which of them a carrier
+     * allows varies: Hamrah-e-Aval carries MASQUE, never WireGuard, while other
+     * SIMs connect on WireGuard instantly. The winning rung is remembered as
+     * history for a support log, but the next connect still starts at MASQUE.
      */
     private fun startChainTunnel() {
         chainMode = true
@@ -3150,6 +3336,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 kotlinx.coroutines.runBlocking {
                     com.msnguard.vpn.foxy.FoxyTunnel.start(this@MsnGuardVpnService)
                 }
+                publishProgress(45) // Foxy session is up; routing comes next
                 sendStatus(STATUS_CONNECTING, Strings.t("Starting device routing…"), 70)
                 // Reference parity: FoxyVPN runs ONE tun2socks engine —
                 // hev-socks5-tunnel — with mapdns always on (DNS provider
@@ -3181,6 +3368,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                     // DoH relay — exactly the false connection to avoid.
                     error("Could not start the Hev tun2socks engine")
                 }
+                publishProgress(90) // tun2socks engine running — verification remains
                 currentVpnIp = ""
                 sendStatus(STATUS_CONNECTED, Strings.t("Foxy connected"))
                 ConnectionLog.record("Foxy: connected — device tunnel up on port 1830")
@@ -3229,6 +3417,273 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             } catch (_: Exception) {
             }
         }, 1L, 1L, TimeUnit.SECONDS)
+    }
+
+    /**
+     * Public Lantern transport, 3.4.0 — the official-app data path.
+     * Radiance runs with its real TUN inbound compiled in and OWNS the tunnel:
+     * this service establishes the Android VpnService interface with the
+     * engine's own address plan, hands the fd to the sidecar over its private
+     * Unix socket (SCM_RIGHTS), and the engine's OpenTun — the twin of the
+     * official app's gomobile VpnService.establish() — serves it to sing-tun.
+     * DNS, routing, fake-IP and the split-tunnel rules all live INSIDE the
+     * engine box now, one process, one store: the cross-engine fake-IP
+     * mismatches and DNS round trips that the Hev+SOCKS bridge caused are
+     * structurally gone. No existing transport is modified — Hev still
+     * fronts every other method exactly as before.
+     */
+    /**
+     * Public Lantern transport, 3.4.4 — the reference data path.
+     * getlantern/lantern's LanternVpnService does NOT pre-establish a TUN: the
+     * engine's openTun(tunOptions) callback builds the VpnService Builder from
+     * the ENGINE'S OWN options at tunnel-start time and returns establish().fd.
+     * The split-process twin: the sidecar's OpenTun relays an OPEN line over the
+     * handoff socket, and this service's [establishLanternTun] — the
+     * createVPNBuilder mirror — answers with a freshly established fd via
+     * SCM_RIGHTS. No pre-staged fd, no boot race, and the connect worker never
+     * silently bails (the 3.4.0–3.4.3 stall: ensureSidecar's armForStart()
+     * invalidated the connect attempt; the worker died at the next isCurrent()
+     * check and the idle reaper killed the orphaned sidecar 240s later).
+     */
+    private fun startLanternTunnel() {
+        val attempt = LanternEngine.armForStart()
+        worker.execute {
+            try {
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                if (proxyMode) error("Lantern requires whole-device VPN mode")
+                sendStatus(STATUS_CONNECTING, Strings.t("Starting Lantern public servers…"), 15)
+                ConnectionLog.record("Lantern: step 1/4 — booting the engine")
+                // Boot the sidecar WITHOUT re-arming: ensureSidecarForConnect
+                // reuses THIS connect attempt (see its comment).
+                if (!LanternEngine.ensureSidecarForConnect(this, attempt)) {
+                    if (!LanternEngine.isCurrent(attempt)) return@execute
+                    error("Could not boot the Lantern engine")
+                }
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                ConnectionLog.record("Lantern: step 2/4 — engine booted")
+                // The app-side of the reference openTun: this service waits for
+                // the engine's OPEN request and establish()es with the engine's
+                // own options. It must be armed BEFORE /connect — ConnectVPN
+                // calls OpenTun during the tunnel start.
+                if (!LanternEngine.startTunHandoffService(this, ::establishLanternTun)) {
+                    if (!LanternEngine.isCurrent(attempt)) return@execute
+                    error(LanternEngine.errorMessage().ifBlank { "Could not arm the TUN handoff service" })
+                }
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                ConnectionLog.record("Lantern: step 3/4 — handing off the TUN on the engine's request")
+                if (!LanternEngine.connect(this, attempt)) {
+                    if (!LanternEngine.isCurrent(attempt)) return@execute
+                    error(LanternEngine.errorMessage().ifBlank { "Could not connect to public Lantern servers" })
+                }
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                ConnectionLog.record("Lantern: step 4/4 — engine connected")
+                publishProgress(90) // engine tunnel is up — verification remains
+                activeSocksPort = LanternEngine.SOCKS_PORT
+
+                synchronized(lanternLifecycleLock) {
+                    if (!LanternEngine.isCurrent(attempt)) return@execute
+                    currentVpnIp = ""
+                    TunnelStatus.isProxyMode = false
+                    TunnelStatus.isNativeTunMode = false
+                    sendStatus(STATUS_CONNECTED, Strings.t("Lantern connected"))
+                    ConnectionLog.record("Lantern: connected — device TUN owned by the Radiance engine (official-app data path)")
+                    repostNotification()
+                    startLanternTrafficPolling()
+                    startWatchdog()
+                }
+            } catch (error: Throwable) {
+                // A stale worker belongs to a stopped/replaced attempt. The
+                // corresponding stop path owns cleanup; never let this worker
+                // close the TUN or sidecar of a newer session.
+                val detail = error.message ?: error::class.java.simpleName
+                if (!LanternEngine.cancelConnect(attempt)) return@execute
+                ConnectionLog.record("Lantern start failed: $detail")
+                synchronized(lanternLifecycleLock) {
+                    if (!LanternEngine.isStoppingAttempt(attempt)) return@execute
+                    runCatching { TunEngineManager.stop(this) }
+                    LanternEngine.disconnectAsync(attempt)
+                    stopWarpTrafficPolling()
+                    // The handoff service's socket dies with the sidecar; the
+                    // TUN it established (if any) belongs to this dead session.
+                    runCatching { tun?.close() }
+                    tun = null
+                    vpnModeActive.set(false)
+                }
+                if (!LanternEngine.isStoppingAttempt(attempt)) return@execute
+                if (stopRequested.get() || userInitiatedStop.get()) return@execute
+                failAndStop(detail)
+            }
+        }
+    }
+
+    /**
+     * The createVPNBuilder mirror (getlantern/lantern's LanternVpnService) —
+     * called from the handoff service when the ENGINE requests the TUN, with
+     * the engine's own serialized TunOptions: addresses, MTU, DNS and routes
+     * all come from the request, exactly like the reference builds from
+     * sing-tun's options. MSN app policy (LAN access, Iran bypass, split
+     * tunneling) applies on top. The previous interface is dropped first —
+     * the reference's stale-descriptor rule — before establish().
+     */
+    private fun establishLanternTun(request: LanternEngine.TunRequest): ParcelFileDescriptor =
+        synchronized(lanternLifecycleLock) {
+            val builder = Builder()
+                .setSession("MSN-GUARD — Lantern")
+                .setMtu(request.mtu)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+            for ((address, prefix) in request.inet4) builder.addAddress(address, prefix)
+            for ((address, prefix) in request.inet6) builder.addAddress(address, prefix)
+            if (request.autoRoute) {
+                // The engine's own resolver list when it has one; Radiance
+                // ships none (its route rules hijack port 53 inside the box),
+                // and 172.19.0.2 keeps the hijack loop closed under MSN's
+                // iran-bypass/split rules (outside 198.18.0.0/15 and the TUN
+                // subnet, routed into the TUN → protocol:dns hijack).
+                val dns = request.dnsServers.ifEmpty { listOf("172.19.0.2") }
+                for (server in dns) {
+                    builder.addDnsServer(java.net.InetAddress.getByName(server))
+                }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    if (request.routes4.isNotEmpty()) {
+                        for ((address, prefix) in request.routes4) builder.addRoute(address, prefix)
+                    } else if (request.inet4.isNotEmpty()) {
+                        builder.addRoute("0.0.0.0", 0)
+                    }
+                    if (request.routes6.isNotEmpty()) {
+                        for ((address, prefix) in request.routes6) builder.addRoute(address, prefix)
+                    } else if (request.inet6.isNotEmpty()) {
+                        builder.addRoute("::", 0)
+                    }
+                    for ((address, prefix) in request.excludes4) {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(address), prefix))
+                    }
+                    for ((address, prefix) in request.excludes6) {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(address), prefix))
+                    }
+                } else {
+                    if (request.routeRanges4.isNotEmpty()) {
+                        for ((address, prefix) in request.routeRanges4) builder.addRoute(address, prefix)
+                    } else if (request.inet4.isNotEmpty()) {
+                        builder.addRoute("0.0.0.0", 0)
+                    }
+                    if (request.routeRanges6.isNotEmpty()) {
+                        for ((address, prefix) in request.routeRanges6) builder.addRoute(address, prefix)
+                    } else if (request.inet6.isNotEmpty()) {
+                        builder.addRoute("::", 0)
+                    }
+                }
+            }
+            val v4 = request.inet4.firstOrNull()
+                ?: error("the engine requested no IPv4 TUN address")
+            val plan = Tun2SocksManager.PrivateAddress(
+                ipAddress = v4.first,
+                subnet = prefixToSubnet(v4.first, v4.second),
+                prefixLength = v4.second,
+                router = prefixToGateway(v4.first, v4.second),
+            )
+            TunEngineManager.syncPrivateAddress(plan)
+            builder.applyLanAccess(tun = plan).applyIranBypass().applySplitTunneling()
+            // Reference openTun rule: explicitly drop the previous fd first —
+            // a stale descriptor surviving restarts/upgrades wedges the tunnel.
+            runCatching { tun?.close() }
+            val pfd = builder.establish()
+                ?: error("Android could not establish the VPN interface (revoked?)")
+            tun = pfd
+            currentTunMtu = request.mtu
+            vpnModeActive.set(true)
+            ConnectionLog.record(
+                "Lantern: TUN established from the engine's plan (fd=${pfd.fd}, mtu=${request.mtu})"
+            )
+            pfd
+        }
+
+    /** "10.10.1.1/30" → "10.10.1.0" (the network of the engine's TUN prefix). */
+    private fun prefixToSubnet(address: String, prefix: Int): String {
+        val octets = java.net.InetAddress.getByName(address).address
+        var host = 0
+        for (octet in octets) host = (host shl 8) or (octet.toInt() and 0xFF)
+        val net = if (prefix == 0) 0 else host and (-1 shl (32 - prefix))
+        return listOf(
+            (net ushr 24) and 0xFF,
+            (net ushr 16) and 0xFF,
+            (net ushr 8) and 0xFF,
+            net and 0xFF,
+        ).joinToString(".")
+    }
+
+    /** "10.10.1.1/30" → "10.10.1.2" (the first host of the engine's TUN subnet). */
+    private fun prefixToGateway(address: String, prefix: Int): String {
+        val subnet = prefixToSubnet(address, prefix)
+        val octets = java.net.InetAddress.getByName(subnet).address.map { it.toInt() and 0xFF }
+        val last = if (prefix >= 31) octets[3] else (octets[3] + 1).coerceAtMost(254)
+        return "${octets[0]}.${octets[1]}.${octets[2]}.$last"
+    }
+
+    private fun startLanternTrafficPolling() {
+        torTrafficTask?.cancel(false)
+        // The generic s0 front path arms the WARP poller at session start
+        // (3.3.5), and a Lantern session runs through that path too. Its
+        // zero-snapshots are neutralized by the LanternEngine guard in the
+        // poller; cancel it here as well so a Lantern session does not keep a
+        // 1 Hz timer alive that can never produce a sample.
+        stopWarpTrafficPolling()
+        // 3.3.1 diagnostic (the warp-stats pattern, 2.3.15): the 3.3.0 field
+        // report — Lantern carries traffic, Down/Up show, Speed pinned at 0 —
+        // cannot be reproduced from source (every link reads correct), so the
+        // poll now records what it actually saw once a minute: the raw counter
+        // values plus how many of the last 60 ticks produced no sample. A
+        // frozen tx with live traffic, a mostly-skipped poller, or a growing
+        // tx with a zero speed each name a different culprit.
+        lanternStatsTick = 0
+        lanternStatsSamples = 0
+        lanternStatsSkipped = 0
+        torTrafficTask = ladderScheduler.scheduleAtFixedRate({
+            try {
+                // 3.4.30 BATTERY (audit): the screen check is FIRST. The old
+                // order called LanternEngine.isRunning — a 350ms /status
+                // control round-trip — on every tick even with the screen
+                // off, waking the sidecar 720 times an hour to decide to do
+                // nothing. shouldSampleTraffic() is two boolean reads; with
+                // the screen dark 14 of 15 ticks now never touch the engine.
+                if (!shouldSampleTraffic()) {
+                    lanternStatsSkipped++
+                    return@scheduleAtFixedRate
+                }
+                if (!LanternEngine.isRunning) {
+                    lanternStatsSkipped++
+                    return@scheduleAtFixedRate
+                }
+                // A failed counter read is SKIPPED, never fed in as zero — see
+                // trafficCountersOrNull. Feeding zeros rebased the baseline and
+                // flashed "0 B/s" while the tunnel was busy (v3.2.29 report).
+                val counters = LanternEngine.trafficCountersOrNull() ?: run {
+                    lanternStatsSkipped++
+                    return@scheduleAtFixedRate
+                }
+                lanternStatsSamples++
+                if (lanternStatsSamples == 1L) {
+                    ConnectionLog.record(
+                        "lantern traffic first sample: tx=" + counters.first + " rx=" + counters.second
+                    )
+                }
+                updateTrafficNotification(counters.first, counters.second)
+                lanternStatsTick++
+                if (lanternStatsTick >= 12) {
+                    lanternStatsTick = 0
+                    ConnectionLog.record(
+                        "lantern stats: tx=" + counters.first + " rx=" + counters.second +
+                            " (samples=" + lanternStatsSamples + " skipped=" + lanternStatsSkipped +
+                            " in the last minute)"
+                    )
+                    lanternStatsSamples = 0
+                    lanternStatsSkipped = 0
+                }
+            } catch (_: Exception) {
+                lanternStatsSkipped++
+            }
+        }, 1L, 5L, TimeUnit.SECONDS)
     }
 
     private fun startShardTunnel() {
@@ -3283,10 +3738,9 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 SmartSplitSub.refreshIfDue(this)
 
                 sendStatus(STATUS_CONNECTING, Strings.t("Starting device routing…"), 70)
-                // The front end is pointed at whichever engine the race left
-                // serving the tunnel: xray on 1824 or the anytls sidecar on
-                // 1826. ShardManager exposes one accessor so this call site
-                // does not have to know the engine split.
+                // The front end is pointed at the tunnel xray left serving:
+                // 1824. ShardManager exposes one accessor so this call site
+                // never hardcodes the port.
                 if (!ShardSocksFront.start(ShardManager.liveSocksPort)) {
                     error("Could not start the UDP front-end")
                 }
@@ -3294,6 +3748,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 if (!TunEngineManager.start(this, tun!!, ShardSocksFront.LISTEN_PORT, mtu = shardMtu)) {
                     error("Could not start device routing")
                 }
+                publishProgress(90) // front + tun2socks running — verification remains
 
                 currentVpnIp = ""
                 val node = ShardManager.activeNode?.displayName ?: "a public node"
@@ -3316,6 +3771,575 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         profiled()
             .getString("log_level", "info")
             .let { it == "debug" || it == "trace" }
+
+    /**
+     * MASTERDNS (3.4.31) — the DNS-tunnel transport.
+     *
+     * Data path (the Foxy shape, deliberately — the proven TCP-only pattern):
+     *   VpnService TUN → Hev (mapdns on: DNS answered from the fake-IP table,
+     *   hostnames handed to SOCKS CONNECT) → the Go engine's SOCKS5 listener
+     *   127.0.0.1:10886 → DNS TXT tunnel to the user's server.
+     *
+     * The engine is a child process (libstormdns.so); its resolver sockets
+     * leave over the carrier because [applySplitTunneling] keeps our whole
+     * package off the TUN — the same mechanism every tun2socks transport here
+     * relies on, no protect socket needed.
+     *
+     * Connect order: TUN established FIRST (so Android's routes exist before
+     * the engine's sockets open), then the engine boots and must print its
+     * session-ready line AND accept a SOCKS dial before we hand the TUN to Hev.
+     * A config id is persisted at connect start so a service restart knows
+     * which config the running session belongs to.
+     */
+    private fun startMasterDnsTunnel() {
+        worker.execute {
+            try {
+                val configId = profiled().getString(MASTERDNS_ACTIVE_CONFIG, "") ?: ""
+                val config = MasterDnsConfigs.byId(this, configId)
+                if (config == null) {
+                    error(Strings.t("No MasterDNS config selected — add one on the DNS page"))
+                }
+                // 3.4.51: the lock's two gates are re-checked HERE, not only at
+                // import — a profile can sit in the list for weeks, and an
+                // expired or foreign-bound one must not start a tunnel. A locked
+                // profile otherwise connects exactly like an unlocked one: its
+                // full data is in the model, only the UI hides it.
+                SlipNetLock.refusal(this, config)?.let { error(it) }
+                // 3.4.51: a SlipNet profile carries its PUBLIC key inside the
+                // profile and has no SecureStore secret, so the key check only
+                // applies to the MasterDNS engines.
+                val slipnet = MasterDnsConfigs.isSlipNet(config.engine)
+                val key = if (slipnet) "" else MasterDnsConfigs.getKey(this, config.id)
+                if (!slipnet && key.isBlank()) {
+                    error(Strings.t("This MasterDNS config has no encryption key — edit it on the DNS page"))
+                }
+
+                // 3.4.59: PROXY MODE — the engine's own SOCKS5 listener IS the
+                // product. No Builder, no TUN, no tun2socks, nothing routed
+                // device-wide: the same shape the Psiphon and WARP proxy paths
+                // already use, and the same port the user configured. SlipNet
+                // reaches its SOCKS face through the bridge port.
+                if (proxyMode) {
+                    startMasterDnsProxy(config, slipnet, key)
+                    return@execute
+                }
+
+                // 3.4.75: two different interfaces, on purpose.
+                //
+                // SlipNet is NOT part of this alignment and nothing about it
+                // changes: its own private address, picked the way it always was,
+                // its profile's MTU, and Hev with mapdns 198.18.0.2. Its engine
+                // (10885) and bridge (10886) keep their ports.
+                //
+                // Only the MasterDNS family — StormDNS, CottenDNS, MasterDNS —
+                // moves to tun2proxy, and only there is the interface fixed the
+                // way WhiteDNS fixes it: 172.19.0.1/30 with 172.19.0.2 as the
+                // virtual DNS, a 1500 MTU, and the IPv6 face tun2proxy's Android
+                // integration expects.
+                val address = if (slipnet) {
+                    Tun2SocksManager.selectPrivateAddress()
+                } else {
+                    Tun2SocksManager.PrivateAddress(
+                        ipAddress = Tun2ProxyEngine.TUN_ADDRESS,
+                        subnet = Tun2ProxyEngine.TUN_SUBNET,
+                        prefixLength = Tun2ProxyEngine.TUN_PREFIX,
+                        router = Tun2ProxyEngine.VIRTUAL_DNS,
+                    )
+                }
+                ConnectionLog.record("MasterDNS: creating TUN before the engine starts")
+                val mtu = if (slipnet) {
+                    // A SlipNet profile declares its own interface MTU; the
+                    // scan measures the carrier, not the tunnel's own sizing.
+                    config.slipnet.normalized().tunMtu
+                } else {
+                    // 3.4.89: the connect-time scan is back on this path, the
+                    // way every other transport sizes its TUN. 3.4.75 pinned
+                    // this at 1500; the VPN-mode field log (06:17:26) then read
+                    // "MTU: 1500 for StormDNS" while the engine's own MTU test
+                    // settled on upload 125 / download 320 for the DNS path it
+                    // carries — the interface was sized for a wire the tunnel
+                    // never has. The scan measures the carrier, so it also
+                    // picks up a carrier that cannot even take 1460, and a scan
+                    // that lands nothing falls back to the stored/default
+                    // MasterDNS value exactly like the other methods do.
+                    MtuAutoScan.tunMtu(
+                        this,
+                        MtuConfig.Method.MASTERDNS,
+                        MtuConfig.get(this, MtuConfig.Method.MASTERDNS),
+                    )
+                }
+                currentTunMtu = mtu
+                ConnectionLog.record("MTU: $mtu for ${MasterDnsConfigs.engineLabel(config)}")
+                val builder = Builder()
+                    .setSession("MSN-GUARD")
+                    .setMtu(mtu)
+                    .addAddress(address.ipAddress, address.prefixLength)
+                    .addRoute("0.0.0.0", 0)
+                    .addRoute(address.subnet, address.prefixLength)
+                if (slipnet) {
+                    builder.addDnsServer(java.net.InetAddress.getByName(HevEngine.MAP_DNS_ADDRESS))
+                } else {
+                    // The virtual DNS is the ONLY resolver — the mapdns contract,
+                    // kept: tun2proxy answers every UDP/53 query itself from its
+                    // 198.18.0.0/15 pool and carries the NAME to the engine, which
+                    // resolves it on the far side. No public resolver may leak app
+                    // DNS out of the tunnel. The /32 is explicit so the query has a
+                    // route of its own; 0.0.0.0/0 would cover it, but a rule named
+                    // for the DNS address is what a field log can be read against.
+                    builder
+                        .addRoute(Tun2ProxyEngine.VIRTUAL_DNS, Tun2ProxyEngine.DNS_ROUTE_PREFIX)
+                        .addDnsServer(java.net.InetAddress.getByName(Tun2ProxyEngine.VIRTUAL_DNS))
+                        // 3.4.75 (work 3): IPv6 enabled, as WhiteDNS has it.
+                        .addAddress(Tun2ProxyEngine.IPV6_ADDRESS, Tun2ProxyEngine.IPV6_PREFIX)
+                        .addRoute("::", 0)
+                }
+                tun = builder
+                    .applyLanAccess(tun = address)
+                    .applyIranBypass()
+                    .applySplitTunneling()
+                    .establish() ?: error("Android could not establish the VPN interface")
+                vpnModeActive.set(true)
+
+                sendStatus(STATUS_CONNECTING, Strings.tf("Starting the %s engine…", MasterDnsConfigs.engineLabel(config)), 20)
+                if (slipnet) {
+                    if (!SlipNetEngine.start(this, config)) {
+                        error(SlipNetEngine.lastError().ifBlank { "SlipNet engine failed to start" })
+                    }
+                    // 3.4.72: the scan's numbers beside the connect — started
+                    // only after the engine is up, so it can never delay it.
+                    DnsDisplayScan.start(this, config)
+                } else {
+                    MasterDnsEngine.start(this, config, key)
+                }
+                publishProgress(60) // engine session ready
+
+                sendStatus(STATUS_CONNECTING, Strings.t("Starting device routing…"), 70)
+                // SlipNet's engines are bridged to a local SOCKS5 front at
+                // BRIDGE_PORT; the MasterDNS engines listen on their own PORT.
+                val dnsSocksPort = if (slipnet) SlipNetEngine.BRIDGE_PORT else MasterDnsEngine.PORT
+                activeSocksPort = dnsSocksPort
+                if (slipnet) {
+                    // Hev stays for SlipNet alone: mapdns answers app DNS and that
+                    // bridge is TCP-only CONNECT, which is all Hev needs.
+                    ConnectionLog.record(
+                        "SlipNet: tun2socks engine = Hev (mapdns ${HevEngine.MAP_DNS_ADDRESS}) — " +
+                            "fixed for this transport, the TUN engine setting does not apply"
+                    )
+                    if (!TunEngineManager.start(this, tun!!, dnsSocksPort, mtu = mtu)) {
+                        error("Could not start the Hev tun2socks engine")
+                    }
+                } else {
+                    // 3.4.75 (work 3): tun2proxy replaces Hev on this path. Its
+                    // virtual DNS is what answers app queries, so mapdns is no
+                    // longer part of this transport at all.
+                    ConnectionLog.record(
+                        "MasterDNS: tun engine = tun2proxy $mtu MTU " +
+                            "(virtual DNS ${Tun2ProxyEngine.VIRTUAL_DNS}, pool ${Tun2ProxyEngine.VIRTUAL_DNS_POOL})"
+                    )
+                    // 3.4.89: the same number the interface was built with, so
+                    // the userspace stack cannot emit a segment the device has
+                    // to drop.
+                    if (!Tun2ProxyEngine.start(tun!!, dnsSocksPort, mtu)) {
+                        error("Could not start the tun2proxy engine: ${Tun2ProxyEngine.lastError()}")
+                    }
+                    // 3.4.79: a started thread is not a started loop. The native
+                    // argv is parsed by clap inside the library, and a rejection
+                    // there returned before the loop ever ran while 3.4.78 still
+                    // went on to publish CONNECTED. Wait for the loop to be
+                    // inside run for 100 ms straight — WhiteDNS's rule — and if
+                    // it never gets there, break the start instead of lying.
+                    if (!Tun2ProxyEngine.awaitEntered()) {
+                        error("tun2proxy exited before VPN routing became ready")
+                    }
+                    dnsTunnelIsTun2Proxy = true
+                }
+                publishProgress(90) // engine + tun engine running — verification remains
+
+                // 3.4.77: the Connected signal, restored. 3.4.75 replaced Hev with
+                // tun2proxy here and dropped these six lines with it, so the
+                // engine came up, the port opened, and the UI still sat on
+                // CONNECTING forever: nothing had told it the tunnel was real.
+                // Same order and same text as 3.4.74 — the app's verification
+                // starts from this signal, not from the progress bar.
+                currentVpnIp = ""
+                sendStatus(STATUS_CONNECTED, Strings.tf("MasterDNS connected via %s", config.domain))
+                ConnectionLog.record(
+                    "MasterDNS: connected — ${MasterDnsConfigs.engineLabel(config)} up on port $dnsSocksPort"
+                )
+                repostNotification()
+                startMasterDnsTrafficPolling()
+                startWatchdog()
+                // 3.4.80: the app-side keepalive, back on this path. 3.4.74 had
+                // it exactly here; 3.4.75's rebuild of the DNS path kept only the
+                // proxy-mode call, and WhiteDNS runs it in its VPN service too
+                // (behind trafficWarmupEnabled, which is on for this config).
+                // The probe itself is unchanged; stop() already runs on teardown.
+                DnsKeepalive.start(dnsSocksPort)
+            } catch (e: Exception) {
+                // 3.4.36 (field log 11): the second connect failed and its
+                // engine output had already scrolled out of the exported
+                // log's window — the failure was undiagnosable from the
+                // device. Snapshot the engine's OWN last lines into
+                // ConnectionLog before teardown so the next field report
+                // names the real refusal instead of an empty tail.
+                ConnectionLog.record("MasterDNS start failed: ${e.message}")
+                MasterDnsEngine.lastEngineLines().forEach {
+                    ConnectionLog.record("MasterDNS: $it")
+                }
+                // The proxy path may have published its front before the failure;
+                // a front left behind holds the user's port and every reconnect
+                // then fails to bind. Idempotent, so harmless on the VPN path.
+                ShardSocksFront.stop()
+                MasterDnsHttpBridge.stop()
+                dnsTunnelIsTun2Proxy = false
+                Tun2ProxyEngine.stop()
+                MasterDnsEngine.stop()
+                SlipNetEngine.stop()
+                DnsDisplayScan.cancel()
+                // 3.4.74: nothing may keep probing a session that never came up.
+                DnsKeepalive.stop()
+                // 3.4.83: a connect the user (or the system) cut short is not a
+                // failure to paint. Teardown already sent its own status, and the
+                // cancel now reaches this catch the moment the wait lets go.
+                if (stopRequested.get() || userInitiatedStop.get()) return@execute
+                failAndStop(e.message ?: "MasterDNS start failed")
+            }
+        }
+    }
+
+    /**
+     * 3.4.75 (work 8): the DNS transports in PROXY MODE, with no front.
+     *
+     * Nothing here touches the device: no [Builder], no TUN, no tun2proxy. The
+     * engine's OWN SOCKS5 listener binds the user's chosen host and port, so
+     * what a client reaches is the engine itself rather than a forwarder in
+     * front of it. That is WhiteDNS's shape, and it is what lets the engine's
+     * UDP ASSOCIATE (DNS only) work: a republishing front answered the UDP
+     * request itself and could not carry it through.
+     *
+     * An HTTP bridge rides on 10887 for clients that only speak HTTP proxies —
+     * Windows takes one system-wide while SOCKS has to be configured per
+     * application. It dials the same engine listener, so the byte path is the
+     * same one.
+     *
+     * SlipNet is the exception and keeps [ShardSocksFront]: its engine's
+     * listener is not SOCKS (the local bridge is what turns daggo into SOCKS5),
+     * so without the front there would be nothing to publish on the user's port.
+     */
+    private fun startMasterDnsProxy(config: MasterDnsConfigs.Config, slipnet: Boolean, key: String) {
+        val host = CoreConfig.proxyBindHost(this)
+        val port = CoreConfig.proxyListenPort(this)
+        TunnelStatus.isProxyMode = true
+        TunnelStatus.isNativeTunMode = false
+        // Never a VPN session: a stale true here would arm the kill switch over a
+        // device that never had a TUN, and the notification would claim routing.
+        vpnModeActive.set(false)
+        ConnectionLog.record(
+            if (slipnet) {
+                "MasterDNS proxy: ${MasterDnsConfigs.engineLabel(config)} — publishing SOCKS on " +
+                    "$host:$port from the SlipNet bridge on 127.0.0.1:${SlipNetEngine.BRIDGE_PORT}"
+            } else {
+                "MasterDNS proxy: ${MasterDnsConfigs.engineLabel(config)} — the engine's own SOCKS5 " +
+                    "listener binds $host:$port (no front)"
+            }
+        )
+
+        sendStatus(
+            STATUS_CONNECTING,
+            Strings.tf("Starting the %s engine…", MasterDnsConfigs.engineLabel(config)),
+            20
+        )
+        if (slipnet) {
+            if (!SlipNetEngine.start(this, config)) {
+                error(SlipNetEngine.lastError().ifBlank { "SlipNet engine failed to start" })
+            }
+            // 3.4.72: the scan's numbers beside the connect — started only
+            // after the engine is up, so it can never delay it.
+            DnsDisplayScan.start(this, config)
+        } else {
+            // 3.4.75 (work 8): the engine binds the USER's port. There is no
+            // second listener, so there is no front to remove and nothing that
+            // can silently answer for the engine.
+            MasterDnsEngine.start(this, config, key, listenHost = host, listenPort = port)
+        }
+        publishProgress(50)
+
+        // The listener this mode publishes. For the MasterDNS engines that is
+        // the engine's own port — it binds the user's port directly (3.4.75,
+        // work 8) — and SlipNet is still republished from its bridge. One
+        // source of truth for both, so the two can never drift apart.
+        val upstream = DnsProxyPlan.upstreamPort(slipnet)
+        if (slipnet && !ShardSocksFront.start(upstream, host, port)) {
+            error("Could not publish the SOCKS proxy on $host:$port")
+        }
+        // Both the outbound-IP check and the watchdog read this: the published
+        // port is the session's SOCKS face in proxy mode.
+        activeSocksPort = port
+        socksListenerPortForWatchdog = port
+        publishProgress(70)
+
+        // Reuses an existing string on purpose: this release adds no keys, so
+        // the four-language tables and their count pins stay untouched.
+        sendStatus(STATUS_CONNECTING, Strings.t("Verifying…"), 80)
+        // 3.4.75 (work 8): readiness is one TCP accept, 300 ms — not a full
+        // SOCKS5 greeting. The engine opened this listener only after its own
+        // session came up, so an accept proves as much as a handshake did, and
+        // the client's first bytes remain the real test once it connects.
+        if (!awaitTcpListener(host, port)) {
+            error("The SOCKS proxy on $host:$port did not accept a connection")
+        }
+        // 3.4.87: an accepted port is not a working session. The engine binds
+        // this listener while its resolver scan is still at zero healthy
+        // entries — the 3.4.86 field shot reads "Connected · Scanning resolvers
+        // 177 / 7629 · 0 healthy" — so the old comment's premise ("the engine
+        // opened this listener only after its own session came up") does not
+        // hold in proxy mode. A SOCKS port that accepts with nothing behind it
+        // is exactly a connect that cannot carry a packet.
+        //
+        // So proxy mode now waits for the same condition that gates a VPN-mode
+        // session: the engine's early-start target. No deadline is invented —
+        // 3.4.83 removed the last one — the wait ends when the scan reaches the
+        // target, when it finishes (one healthy is enough; zero is a failure),
+        // when the engine dies, or when the user cancels.
+        if (!slipnet) awaitDnsEarlyStart(config.healthyResolvers)
+        if (!slipnet && !MasterDnsHttpBridge.start(host, port)) {
+            // Part of this mode's promise: a client that was told 10887 exists
+            // must find it. A port that cannot be bound fails the connect.
+            error("Could not open the HTTP proxy on $host:${MasterDnsHttpBridge.PORT}")
+        }
+
+        currentVpnIp = ""
+        connected.set(true)
+        // 3.4.75 (work 4): a session that came up resets the restart backoff to
+        // its floor — the doubling only ever measures consecutive failures.
+        dnsRestartDelayMs = 0L
+        sendStatus(STATUS_CONNECTED, Strings.tf("MasterDNS connected via %s", config.domain))
+        ConnectionLog.record(
+            "MasterDNS proxy: connected — SOCKS on $host:$port" +
+                if (slipnet) " (via the SlipNet bridge)" else " (the engine's own listener)"
+        )
+        repostNotification()
+        startMasterDnsTrafficPolling()
+        startWatchdog()
+        // 3.4.74: WhiteDNS's app-side keepalive, against the published listener.
+        // After Connected, never delaying it, and a failed probe is only a log.
+        DnsKeepalive.start(port)
+    }
+
+    /**
+     * 3.4.75 (work 8): proves the published port is listening, and nothing more.
+     *
+     * This used to send a SOCKS5 greeting and require a SOCKS5 answer, on the
+     * theory that a front could accept and then stall. With no front, the
+     * listener IS the engine's own — and the engine opened it only after its
+     * MTU tests, its session handshake and its bind all succeeded, so an accept
+     * is already the strong signal. A full greeting adds a round-trip on a
+     * transport where every round-trip is the expensive part, and it is what
+     * made a working session wait.
+     *
+     * 300 ms per attempt, retried within [DNS_PROXY_READY_BUDGET_MS].
+     */
+    private fun awaitTcpListener(host: String, port: Int): Boolean {
+        val probeHost = if (host == "0.0.0.0" || host == "::" || host.isBlank()) "127.0.0.1" else host
+        val deadline = SystemClock.elapsedRealtime() + DNS_PROXY_READY_BUDGET_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (stopRequested.get() || userInitiatedStop.get()) return false
+            val accepted = runCatching {
+                java.net.Socket().use { probe ->
+                    probe.connect(java.net.InetSocketAddress(probeHost, port), TCP_READY_PROBE_MS)
+                }
+            }.isSuccess
+            if (accepted) return true
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                return false
+            }
+        }
+        ConnectionLog.record("MasterDNS proxy: nothing accepted on $host:$port within ${DNS_PROXY_READY_BUDGET_MS}ms")
+        return false
+    }
+
+    /**
+     * 3.4.87: the fewest healthy resolvers the engine calls a session — now
+     * [wanted], the user's own "Healthy resolvers before connect".
+     *
+     * 3.4.90 replaced the fixed 8 with that setting (8, 32 or 40, default 8),
+     * which the same config renders into the engine as MTU_EARLY_START_TARGET.
+     * 8 was never a free choice: it is `max(uploadSetup, downloadSetup)` of the
+     * shipped session rules and the same number as `poolActiveFloor` in
+     * `internal/client/mtu_pool.go`, so the default keeps the old behaviour
+     * exactly. A short roster cannot reach the asked-for number, so the target
+     * is capped at the roster's own size: a two-resolver list targets 2, a
+     * one-resolver list targets 1. A roster that has not reported a size yet
+     * has no target (0), and 0 never satisfies the gate.
+     */
+    private fun dnsEarlyStartTarget(total: Int, wanted: Int): Int =
+        if (total <= 0) 0 else minOf(wanted, total)
+
+    /**
+     * 3.4.88: the list size the early-start target is capped by.
+     *
+     * The engine's own scan line carries the roster it is working through
+     * (`Accepted (16/7629)`), so that is the number whenever it exists. A
+     * session that booted from the resolver cache already holds a live pool
+     * before the scan has printed a single count — there the pool's own size is
+     * the only roster the app knows, and it caps the target the same way, so a
+     * two-resolver cache targets two instead of eight.
+     */
+    private fun dnsRosterSize(state: DnsScanProgress.State?, pool: MasterDnsStats.Resolvers?): Int {
+        if (state != null && state.total > 0) return state.total
+        if (pool == null) return 0
+        return pool.active + pool.standby + pool.valid
+    }
+
+    /**
+     * 3.4.87: blocks the proxy connect until the engine has resolvers behind its
+     * listener, so "Connected" means traffic can move.
+     *
+     * The three ways out, all of them natural ends — there is no deadline here
+     * on purpose (3.4.83 removed the last one, and a timer here would turn a
+     * slow scan into a false failure):
+     *
+     *   * the engine's live pool reached the user's target
+     *     ([dnsEarlyStartTarget]) valid entries, or
+     *     the running scan reached that many healthy → connect. 3.4.88: the
+     *     pool comes first, because a cache boot already holds one while the
+     *     background scan is still at zero;
+     *   * the scan finished (`done >= total`) with at least one valid resolver
+     *     in the pool or one healthy in the scan → connect, because the target
+     *     is a goal and the floor is one;
+     *   * the scan finished with an empty pool and zero healthy → `error()`,
+     *     which the caller turns into STATUS_FAILED. Reporting Connected on an
+     *     empty pool is the exact lie 3.4.87 removed.
+     *
+     * It also leaves quietly when the user cancels or the engine dies; the
+     * caller's teardown handles both.
+     */
+    private fun awaitDnsEarlyStart(wanted: Int) {
+        var lastLine: String? = null
+        while (true) {
+            if (stopRequested.get() || userInitiatedStop.get()) return
+            if (!MasterDnsEngine.isRunning) {
+                error("The DNS engine stopped before a healthy resolver was found")
+            }
+            // 3.4.88: the gate counts the engine's LIVE POOL, never the healthy
+            // entries of whichever scan happens to be running.
+            //
+            // The 3.4.87 field log (SOCKS Proxy) is the reason: the session was
+            // ready on a cache boot with `WD_RESOLVERS active=128 valid=128`,
+            // then the engine started a full background scan from zero and the
+            // app read `DnsScanProgress`, which that scan rewrites. The gate
+            // therefore saw "1 healthy", waited for 8 out of a list whose hit
+            // rate is around 2%, and the dial sat on Connecting over a pool that
+            // could already carry traffic. `WD_RESOLVERS valid=` is the same
+            // number the DNS page's Active/Valid cards show: the pool that
+            // exists right now, cache boots included.
+            val state = DnsScanProgress.current()
+            val pool = MasterDnsStats.resolvers()
+            val poolValid = pool?.valid ?: 0
+            val scanHealthy = state?.healthy ?: 0
+            val target = dnsEarlyStartTarget(dnsRosterSize(state, pool), wanted)
+            // Either counter is enough: an engine that never prints
+            // `WD_RESOLVERS` (or prints it late) keeps the scan-shaped wait it
+            // had in 3.4.87, so this can never hang a session that used to
+            // connect.
+            if (target > 0 && (poolValid >= target || scanHealthy >= target)) return
+            if (state != null && state.total > 0) {
+                if (state.done >= state.total) {
+                    // The scan settled: the pool is what it is now. Only a scan
+                    // that finished on an empty pool with nothing valid behind
+                    // the listener is a failure.
+                    if (poolValid >= 1 || scanHealthy >= 1) return
+                    error(Strings.t("Scan finished with no healthy resolvers"))
+                }
+                // The line the prompt names: "Connecting… · Scanning resolvers
+                // X / Y · Z healthy". The label is Connecting because this gate
+                // only runs before a session exists, and the Activity's own
+                // ticker paints the same line on MAIN and the DNS page.
+                val line = DnsScanProgress.line(
+                    Strings.t("Connecting…"),
+                    Strings.t("Scanning resolvers %s / %s · %s healthy"),
+                )
+                if (line != null && line != lastLine) {
+                    lastLine = line
+                    // 3.4.88: the scan line is a measurement, not one of the
+                    // five connect stages, so it goes out with steps = 0 and no
+                    // "· 5/5" tail — exactly the line VPN mode shows.
+                    sendStatus(STATUS_CONNECTING, line, 85, steps = 0)
+                }
+            }
+            // A poll cadence, not a deadline: how often the loop looks, never
+            // how long it is willing to wait.
+            SystemClock.sleep(DNS_SCAN_GATE_POLL_MS)
+        }
+    }
+
+    /**
+     * Feeds the app-UID traffic counters into the notification pipeline.
+     *
+     * The Go engine exposes no stats API and Hev keeps no counters, so the
+     * session's bytes are read from [android.net.TrafficStats] for OUR OWN uid
+     * — the engine's resolver sockets, Hev's TUN reads and our own probe traffic
+     * are the only sockets this uid owns while the session is up, because the
+     * VPN Builder excludes the package from the TUN (nothing loops back into
+     * the counters). The baseline is captured at connect; the delta is the
+     * session's honest byte count. On a FAILED read the sample is skipped —
+     * never fed in as zeros (the rebase-guard rule from the traffic pipeline).
+     */
+    private fun startMasterDnsTrafficPolling() {
+        torTrafficTask?.cancel(false)
+        masterDnsTxBase = -1L
+        masterDnsRxBase = -1L
+        // The first MTU beat is a minute after the session came up; the engine's
+        // own line has just been written, so an immediate repeat adds nothing.
+        lastSyncedMtuBeatAt = SystemClock.elapsedRealtime()
+        torTrafficTask = ladderScheduler.scheduleAtFixedRate({
+            try {
+                // 3.4.51: the SlipNet engines feed the same uid counters.
+                if (!MasterDnsEngine.isRunning && !SlipNetEngine.isRunning) return@scheduleAtFixedRate
+                // 3.4.80: the synced MTU, repeated every 60 s while the session
+                // is up. The engine prints the pair once, at the top of the
+                // session, so an export that starts mid-session used to carry no
+                // MTU at all. Read-only: the values are the engine's.
+                val beatNow = SystemClock.elapsedRealtime()
+                if (MasterDnsEngine.isRunning && beatNow - lastSyncedMtuBeatAt >= SYNCED_MTU_BEAT_MS) {
+                    lastSyncedMtuBeatAt = beatNow
+                    MasterDnsSyncedMtu.beat()?.let { ConnectionLog.record(it) }
+                }
+                // 3.4.75 (work 9): the engine reports its own tunnel totals once
+                // a second, so the numbers on screen are the tunnel's — not every
+                // byte this process sent, resolver probes included. Nothing is
+                // sampled here: the line itself is the 1 s beat, and it keeps
+                // arriving with the screen off.
+                val engine = MasterDnsStats.traffic()
+                if (engine != null) {
+                    updateTrafficNotification(engine.upTotal, engine.downTotal)
+                    return@scheduleAtFixedRate
+                }
+                // No stats yet (a session less than a second old) or a SlipNet
+                // session, which does not print them: the uid counter, sampled
+                // as before so a screen-off session costs what it always did.
+                if (!shouldSampleTraffic()) return@scheduleAtFixedRate
+                val tx = android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
+                val rx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid())
+                if (tx < 0 || rx < 0) return@scheduleAtFixedRate // failed read: skip, never zeros
+                if (masterDnsTxBase < 0) { masterDnsTxBase = tx; masterDnsRxBase = rx; return@scheduleAtFixedRate }
+                updateTrafficNotification(tx - masterDnsTxBase, rx - masterDnsRxBase)
+            } catch (_: Exception) {
+            }
+        }, 1L, 1L, TimeUnit.SECONDS)
+    }
+
+    /** Session baselines for the uid-counter read; -1 until the first sample. */
+    private var masterDnsTxBase = -1L
+    private var masterDnsRxBase = -1L
+
+    /** When the synced MTU was last written to the log (3.4.80). */
+    private var lastSyncedMtuBeatAt = 0L
+
+    /** 3.4.80: how often an up session repeats its synced MTU into the log. */
+    private val SYNCED_MTU_BEAT_MS = 60_000L
 
     /**
      * Feeds [ShardSocksFront]'s counters into the traffic pipeline.
@@ -3505,6 +4529,23 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 // When a chained front is active its poller already feeds the pipeline.
                 // Guard against stacking two sources in the same second.
                 if (TorSocksFront.isRunning || ShardSocksFront.isRunning) return@scheduleAtFixedRate
+                // 3.3.5: the Lantern front too. Its own poller
+                // (startLanternTrafficPolling) feeds the pipeline with
+                // Radiance's cumulative counters, while this poller's
+                // NativeCore snapshot here is [0, 0] — no native core is
+                // running. Interleaving those zeros with the real counters
+                // trips the backwards-sample rebase in
+                // updateTrafficNotification every second, which is exactly the
+                // 3.3.4 field report: "lantern stats" grows in the log while
+                // Up/Down/Speed sit at 0 on the screen.
+                if (LanternEngine.isRunning) return@scheduleAtFixedRate
+                // 3.4.32: the MasterDNS engine too. Its own poller
+                // (startMasterDnsTrafficPolling) feeds the pipeline with the
+                // uid counters, while this poller's NativeCore snapshot here is
+                // fabricated zeros — no native core runs on that transport.
+                // The field log shows the zero lines interleaved with a live
+                // session; the same trap and same fix as Lantern (3.3.5).
+                if (MasterDnsEngine.isRunning || SlipNetEngine.isRunning) return@scheduleAtFixedRate
                 // 2.3.18: the screen-off throttle is back, narrower than before.
                 // 2.3.15 removed it because the guards swallowed samples while
                 // `connected` was still being latched — but that is now the only
@@ -3576,9 +4617,17 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
     private fun startWatchdog() {
         watchdogTask?.cancel(false)
         reconnectAttempts = 0
+        watchdogTick = 0
         watchdogTask = ladderScheduler.scheduleWithFixedDelay({
             try {
                 if (stopRequested.get() || userInitiatedStop.get()) return@scheduleWithFixedDelay
+                // 3.4.75 (work 4): this scheduler now ticks every second for the
+                // DNS path. Everything else is checked on the same 30 s beat it
+                // always had — see WATCHDOG_SLOW_EVERY.
+                if (!currentProtocol.contains("MASTERDNS")) {
+                    watchdogTick++
+                    if (watchdogTick % WATCHDOG_SLOW_EVERY != 0) return@scheduleWithFixedDelay
+                }
                 // A slow aether connect (identity provisioning over a dead UDP
                 // path can take minutes) outlives waitForSocksReady's deadline
                 // with the listener still down. That is not a dead tunnel — it
@@ -3594,6 +4643,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                         repostNotification()
                         sendStatus(STATUS_CONNECTED)
                         ConnectionLog.record("aether SOCKS listener up (late) — connected")
+                        WarpUdpgwFront.warmDnsCache()
                         // 2.3.15: polling was armed in startTunnel, so this is a
                         // no-op guard, not a first start — but keep the call site
                         // so a future change to the arm order cannot regress this
@@ -3608,6 +4658,20 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 }
                 if (!connected.get()) return@scheduleWithFixedDelay
                 val dead = tunnelIsDead() ?: return@scheduleWithFixedDelay
+                // 3.4.75 (work 4): WhiteDNS's two rules for a DNS session.
+                //   VPN: the engine's or tun2proxy's death ENDS the session —
+                //        no reconnect loop behind the user's back.
+                //   Proxy: the listener is the product, so it is rebuilt, with a
+                //        delay that doubles from 2 s to 30 s; the first failure
+                //        that cannot be rebuilt at all ends the session.
+                if (currentProtocol.contains("MASTERDNS")) {
+                    if (proxyMode) {
+                        restartMasterDnsProxy(dead)
+                    } else {
+                        endMasterDnsSession(dead)
+                    }
+                    return@scheduleWithFixedDelay
+                }
                 // SHARD can usually be repaired without a disconnect: the pool has
                 // other nodes and the TUN, tun2socks and the front-end are all still
                 // healthy, so only the process behind the port needs replacing. This
@@ -3664,6 +4728,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         currentVpnIp = ""
         lastExitIp = ""
         currentCountry = ""
+        currentCountryIso = ""
         sendStatus(STATUS_CONNECTED, Strings.tf("SHARD connected via %s", node))
         ConnectionLog.record("SHARD: now on $node")
         repostNotification()
@@ -3680,6 +4745,71 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
     }
 
     /**
+     * 3.4.75 (work 4): end a DNS session whose data path died, without a
+     * reconnect.
+     *
+     * WhiteDNS has no auto-reconnect on this transport: the engine process IS
+     * the session, and a dead one means the user dials again. This is the same
+     * teardown the "auto reconnect is off" branch performs — status first, then
+     * the tunnel down, then the kill switch if it is armed, then the service —
+     * so a DNS drop leaves nothing behind to leak.
+     */
+    private fun endMasterDnsSession(reason: String) {
+        val armed = killSwitchArmed()
+        ConnectionLog.record("MasterDNS: $reason — session ended (no auto-reconnect on this transport)")
+        stopWatchdog()
+        connected.set(false)
+        sendStatus(STATUS_FAILED, reason)
+        stopTunnel(notify = false)
+        if (sealWithKillSwitch(armed)) {
+            sendStatus(STATUS_FAILED, Strings.t("Kill switch active — tunnel dropped"))
+            return
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * 3.4.75 (work 4): rebuild a proxy-mode DNS listener after it died.
+     *
+     * Proxy mode has no TUN and no kill switch: the listener is the whole
+     * product, so a dead engine is rebuilt instead of ending the session — with
+     * the delay doubling from [DNS_RESTART_MIN_MS] to [DNS_RESTART_MAX_MS] so a
+     * broken carrier cannot turn into a hot restart loop. The delay returns to
+     * its floor on the next successful connect (startMasterDnsProxy), and a
+     * restart that cannot come up fails the session through the ordinary start
+     * path, which is the "never started successfully" end of the rule.
+     */
+    private fun restartMasterDnsProxy(reason: String) {
+        if (dnsRestartArmed) return
+        val config = storedConfig ?: return
+        dnsRestartArmed = true
+        dnsRestartDelayMs = if (dnsRestartDelayMs < DNS_RESTART_MIN_MS) {
+            DNS_RESTART_MIN_MS
+        } else {
+            (dnsRestartDelayMs * 2).coerceAtMost(DNS_RESTART_MAX_MS)
+        }
+        val delay = dnsRestartDelayMs
+        ConnectionLog.record(
+            "MasterDNS proxy: $reason — restarting in ${delay / 1000}s " +
+                "(backoff ${DNS_RESTART_MIN_MS / 1000}s..${DNS_RESTART_MAX_MS / 1000}s)"
+        )
+        stopWatchdog()
+        connected.set(false)
+        stopTunnel(notify = false, teardownService = false)
+        ladderScheduler.schedule({
+            try {
+                if (userInitiatedStop.get()) return@schedule
+                startTunnel(config)
+            } catch (e: Exception) {
+                ConnectionLog.record("MasterDNS proxy restart failed: ${e.message}")
+            } finally {
+                dnsRestartArmed = false
+            }
+        }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    /**
      * Reason the current data path is broken, or null when it looks healthy.
      *
      * Per-transport because each has a different thing that can die silently.
@@ -3692,9 +4822,34 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // Deliberately NOT required in proxy mode: there is no TUN and no
         // tun2socks, so demanding it would report a healthy proxy as dead on the
         // first watchdog tick and auto-reconnect would loop forever.
+        // LANTERN is NOT here anymore (3.4.0): no Hev bridge runs for it —
+        // the Radiance engine owns the TUN, so there is no tun2socks to die.
         val needsRouting = psiphonVpnMode || currentProtocol.contains("TOR") ||
             currentProtocol.contains("SHARD")
         if (needsRouting && !TunEngineManager.isRunningAny) return "device routing stopped"
+
+        if (currentProtocol.contains("LANTERN")) {
+            // 3.4.30 BATTERY (audit): a screen-off Lantern session is the
+            // NORM, not a failure mode — the engine keeps its own keepalive
+            // and the 3.4.21 liveness sensor owns mid-session deaths from
+            // the engine's own log. Probing /status (a 350ms control
+            // round-trip that wakes the sidecar) and the SOCKS listener every
+            // 30s overnight bought ~960 radio/CPU wakeups that could only
+            // ever confirm a healthy session. So with the screen off, only
+            // the CHEAP fact decides: isSessionActive is exactly
+            // running-flag AND live-process — no round-trip at all. If that
+            // says the session is gone, the real probes below run once and
+            // report it; a healthy screen-off session probes nothing.
+            if (!isScreenInteractive()) {
+                if (!LanternEngine.isSessionActive && !LanternEngine.isRunning) {
+                    return "the Lantern/Radiance tunnel stopped"
+                }
+                return null
+            }
+            if (!LanternEngine.isRunning) return "the Lantern/Radiance tunnel stopped"
+            if (!LanternEngine.isSocksReady()) return "the Lantern SOCKS listener stopped"
+            return null
+        }
 
         // SHARD: three things can die independently, and they are reported in the
         // order that decides what the caller does about it — the two repairable ones
@@ -3865,6 +5020,39 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             // circuit it holds is dead, so tor's own liveness is not enough here.
             // Checked last so a plainer cause is reported in preference to this.
             if (chainMode && !NativeCore.isRunning()) return "the WARP leg carrying Tor stopped"
+            return null
+        }
+        // 3.4.71: the same engine test for a DNS session in VPN mode. Nothing in
+        // this service owns a DNS engine's lifetime but the engine itself, so a
+        // DNS session is never called dead for a probe — only for the event that
+        // ends it (WhiteDNS's rule). The TUN and Hev live in this process and are
+        // not part of that verdict.
+        if (currentProtocol.contains("MASTERDNS") && !proxyMode) {
+            if (!MasterDnsEngine.isRunning && !SlipNetEngine.isRunning) {
+                return "the DNS engine exited"
+            }
+            // 3.4.75 (work 4): the tunnel engine is part of the data path now, so
+            // its death is the session's. The flag keeps SlipNet — still on Hev —
+            // out of a test that was never about it.
+            if (dnsTunnelIsTun2Proxy && !Tun2ProxyEngine.isRunning) {
+                return "the tun2proxy engine stopped"
+            }
+            return null
+        }
+        // 3.4.59: a DNS transport in proxy mode has no core, no TUN and no
+        // tun2socks — the engine process and the published front are the whole
+        // data path. Without this branch the generic core check below sees no
+        // NativeCore, calls a healthy listener dead, and auto-reconnect loops.
+        if (proxyMode && currentProtocol.contains("MASTERDNS")) {
+            if (!MasterDnsEngine.isRunning && !SlipNetEngine.isRunning) {
+                return "the DNS engine exited"
+            }
+            // 3.4.75 (work 8): the MasterDNS engines publish themselves — there
+            // is no front to check any more. SlipNet still needs one, and only
+            // while SlipNet is the running engine.
+            if (SlipNetEngine.isRunning && !ShardSocksFront.isRunning) {
+                return "the SOCKS front-end stopped"
+            }
             return null
         }
         // A core-backed SOCKS session (MASQUE/WireGuard/WoW in proxy mode) has no Go
@@ -4277,69 +5465,43 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             .apply()
         ConnectionLog.record(
             "$currentProtocol carried real traffic on this network — " +
-                "Psiphon-over-WARP will try it first"
+                "recorded as history"
         )
     }
+
+    /**
+     * Transport NAME of the last successful auto rung (per inner tunnel).
+     *
+     * Written alongside [CoreConfig.CHAIN_OUTER_PREF] (its index) so a ladder
+     * reorder can be detected: an index alone cannot say which transport it
+     * meant once the order changes. Both are history — nothing reads them to
+     * decide a connect — and neither picks the starting rung.
+     */
+    private val CHAIN_OUTER_TRANSPORT_PREF = "chain_outer_transport"
+    private val CHAIN_OUTER_TRANSPORT_TOR_PREF = "chain_outer_transport_tor"
+
+    private fun chainOuterTransportPref(inner: String): String =
+        if (inner == "Tor") CHAIN_OUTER_TRANSPORT_TOR_PREF else CHAIN_OUTER_TRANSPORT_PREF
 
     /**
      * Try each WARP transport in turn until one is carrying traffic.
      *
      * Returns the label of the transport that came up, or null when none did.
      *
-     * Starts from the rung with the best evidence for this network, then wraps, so
-     * every rung still gets a turn but the likeliest one goes first. That matters
-     * more here than in the Psiphon ladder: a rung the carrier blocks outright does
-     * not fail fast — MASQUE keeps scanning gateways until its budget expires — so a
-     * wrong starting rung costs the user most of a minute.
-     *
-     * Evidence is ranked, strongest first:
-     *
-     *  1. [CoreConfig.CHAIN_OUTER_PREF] — a transport that has carried Psiphon
-     *     inside it before. Direct evidence about the exact job at hand.
-     *  2. [CoreConfig.PLAIN_WORKING_TRANSPORT_PREF] — a transport that reached the
-     *     internet unchained on this carrier. Weaker (carrying Psiphon is harder
-     *     than carrying ordinary traffic, so this can still fail) but far better
-     *     than a static order, and it is the common case for a user who used the
-     *     app normally before arming the chain.
-     *  3. Ladder order — a fresh install with no history at all starts at MASQUE and
-     *     walks the usual sequence.
+     * Every automatic raise starts at the head of [CoreConfig.CHAIN_OUTER_LADDER]
+     * — MASQUE — and then walks the rest in order (3.4.69). What last carried the
+     * leg, and what last carried plain traffic on this carrier, are still
+     * recorded, but they are history: they no longer choose the starting rung. A
+     * rung the carrier blocks does not fail fast — MASQUE keeps scanning gateways
+     * until its budget expires — so a wrong start costs the user most of a
+     * minute, and the name-tested MASQUE rung is the one worth spending that
+     * minute on.
      *
      * Each rung gets its own budget (see [chainOuterBudgetMs]) and the core is fully
      * stopped between attempts: `aether_start_json` refuses to run twice
      * concurrently (its RUNNING compare_exchange returns "already running"), so the
      * next rung would fail instantly if the previous one were still unwinding.
      */
-    /**
-     * Transport NAME of the last successful auto rung (per inner tunnel).
-     *
-     * Written alongside [CoreConfig.CHAIN_OUTER_PREF] (its index) so a ladder
-     * reorder can be detected: an index alone cannot say which transport it
-     * meant once the order changes.
-     */
-    private val CHAIN_OUTER_TRANSPORT_PREF = "chain_outer_transport"
-    private val CHAIN_OUTER_TRANSPORT_TOR_PREF = "chain_outer_transport_tor"
-
-    /** Size of the ladder before the alpha46 reorder (masque, wireguard, gool). */
-    private val OLD_LADDER_SIZE = 3
-
-    /** The pre-alpha46 ladder order, for remapping a stored index once. */
-    private val OLD_LADDER = listOf("masque", "wireguard", "gool")
-
-    /**
-     * Map an index written under the old ladder onto the new order.
-     *
-     * The remap is by NAME: old index → old name → new index. A stored 0 that
-     * meant MASQUE lands on the new MASQUE index (1), a stored 2 that meant
-     * WoW stays 2 — the transport itself is preserved, only its position moves.
-     */
-    private fun remapLegacyIndex(oldIndex: Int): Int {
-        if (oldIndex !in OLD_LADDER.indices) return -1
-        return CoreConfig.CHAIN_OUTER_LADDER.indexOf(OLD_LADDER[oldIndex])
-    }
-
-    private fun chainOuterTransportPref(inner: String): String =
-        if (inner == "Tor") CHAIN_OUTER_TRANSPORT_TOR_PREF else CHAIN_OUTER_TRANSPORT_PREF
-
     private fun raiseOuterLeg(inner: String = "Psiphon"): String? {
         // Auto gives the whole ladder; a pinned transport gives just that one, with
         // no fallback — a pin exists to stop the app spending a minute on transports
@@ -4350,59 +5512,23 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         val forTor = inner == "Tor"
         val ladder = CoreConfig.chainOuterCandidates(this, forTor)
         val auto = ladder.size > 1
-        val prefs = profiled()
-        // -1, not 0: absent must be distinguishable from "rung 0 worked", or a fresh
-        // install would look like it had already proven MASQUE and the plain-history
-        // hint below would never be consulted.
-        // The ladder was reordered in alpha46 (WireGuard now leads). A stored
-        // index from the old order points at a DIFFERENT rung — a legacy 0
-        // would start the walk on WireGuard and believe it had proven MASQUE.
-        // Re-anchor: keep only indices whose remembered transport actually is
-        // that index in the NEW order (chain_outer_transport stores the name).
-        val legacyChainMemory = prefs.getInt(CoreConfig.CHAIN_OUTER_PREF, -1)
-        val chainTransportName = prefs.getString(CHAIN_OUTER_TRANSPORT_PREF, null)
-        val chainMemory = if (
-            chainTransportName == null && legacyChainMemory in 0 until OLD_LADDER_SIZE
-        ) {
-            // No name recorded yet: this is a value written before alpha46 —
-            // remap it through the old ladder's order rather than guessing.
-            remapLegacyIndex(legacyChainMemory)
-        } else {
-            legacyChainMemory
-        }
-        // A recorded NAME that disagrees with the index means the ladder moved
-        // under it again — trust the name and re-anchor the index.
-        val namedIndex = chainTransportName?.let { CoreConfig.CHAIN_OUTER_LADDER.indexOf(it) }
-            ?.takeIf { it >= 0 } ?: chainMemory
-        val plainHint = prefs.getString(CoreConfig.PLAIN_WORKING_TRANSPORT_PREF, null)
-            ?.let { ladder.indexOf(it) }
-            ?.takeIf { it >= 0 }
-        // The remembered index is into the full ladder, so it only means anything
-        // when the full ladder is what we are walking.
-        val start = when {
-            !auto -> 0
-            namedIndex in ladder.indices -> namedIndex
-            plainHint != null -> plainHint
-            else -> {
-                // No history at all — the user just asked WireGuard to go first on
-                // Auto. Without evidence there is no reason to prefer MASQUE over a
-                // plain WireGuard leg that has never been tried on this carrier.
-                val wireguardIndex = ladder.indexOf("wireguard")
-                if (wireguardIndex >= 0) wireguardIndex else 0
-            }
-        }
+        // 3.4.69: an automatic raise always begins at the head of the ladder,
+        // MASQUE — the rung this carrier's filter leaves standing. What last
+        // worked is still recorded below (history for a support log), but it no
+        // longer picks the start: honouring it put WireGuard
+        // first on every phone that had ever carried it, and a rung the carrier
+        // blocks does not fail fast here (MASQUE can spend its whole budget
+        // scanning gateways), so the wrong start costs most of a minute.
+        val start = 0
 
         if (!auto) {
             ConnectionLog.record(
                 "Chain: outer transport pinned to ${CoreConfig.chainOuterLabel(ladder[0])}"
             )
-        } else if (namedIndex !in ladder.indices && plainHint != null) {
-            // Say which evidence was used. Without this the reordering is invisible
-            // and a support log cannot distinguish it from the static order.
+        } else {
             ConnectionLog.record(
-                "Chain: no chained history yet — starting with " +
-                    "${CoreConfig.chainOuterLabel(ladder[plainHint])}, which last carried " +
-                    "real traffic on its own"
+                "Chain: auto outer ladder " +
+                    ladder.joinToString(" → ") { CoreConfig.chainOuterLabel(it) }
             )
         }
 
@@ -4497,9 +5623,11 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             }
 
             if (awaitOuterProxy(budget)) {
-                // Remember what worked, so the next automatic connect starts here.
-                // Only meaningful for the full ladder: with a pin there is one entry
-                // and the index would refer to the wrong transport later.
+                // Remember what worked: history for a support log, not a
+                // starting point — the next automatic raise still begins at
+                // MASQUE. Only meaningful for the full ladder:
+                // with a pin there is one entry and the index would refer to the
+                // wrong transport later.
                 if (auto) {
                     profiled().edit()
                         .putInt(CoreConfig.CHAIN_OUTER_PREF, index)
@@ -4619,12 +5747,40 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
      * Start a tunnel. Always whole-device VPN mode — proxy mode was removed, so
      * there is no longer a `vpnMode` parameter to branch on.
      */
+    /**
+     * Adaptive P0: the arm id the current session corresponds to, so the
+     * oracle's verdict is attributed to the preset actually in effect. The
+     * user's own picks (not yet the engine's) map onto catalog arms; an
+     * unmapped combination reports null and the verdict is still logged, just
+     * not attributed — which is exactly the honest answer.
+     */
+    private fun adaptiveArmIdForCurrentSession(): String? {
+        val proto = currentProtocol.lowercase()
+        val engine = TunEnginePref.get(this)
+        return when (proto) {
+            "wireguard" -> "wg." + (if (engine == TunEnginePref.HEV) "hev" else "zeptun") + "." +
+                CoreConfig.warpScannerMode(this).removePrefix("ptech-").let { if (it == "ipv4") "ptech4" else it }
+            "masque" -> "masque.default"
+            "gool" -> "gool.classic"
+            "mim" -> "mim.default"
+            else -> null
+        }
+    }
+
     private fun startTunnel(config: String) {
+        // Satisfy the startForeground contract BEFORE any early return: a tile
+        // tap on an already-live (Foxy-invisible) session used to reach this
+        // guard and bounce without ever calling startForeground for the
+        // startForegroundService that brought us here.
+        startAsForeground()
         if (!connected.compareAndSet(false, true)) return
         // Claims the service for this session. Every worker below captures the value
         // it saw here, so a teardown block that runs late can recognise that a newer
         // session has taken over and keep its hands off the lifecycle.
         val generation = ++sessionGeneration
+        // Fresh diagnostics state for this session: establish time is re-stamped
+        // when the new TUN lands, and the one-shot tunnel probe re-arms.
+        TunnelDiagnostics.resetSession()
         // A start supersedes any pending retry, whoever asked for it.
         reconnectTask?.cancel(false)
         reconnectTask = null
@@ -4651,6 +5807,26 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
 
         currentProtocol = config.substringAfter("\"protocol\":\"").substringBefore('"').uppercase()
         currentVpnIp = ""
+        // Adaptive engine P0 (observe-only): fingerprint the network this
+        // session starts on. Cheap (cached 30 min per network, passive axes
+        // from the existing log + two TCP micro-probes) and can never throw.
+        // The verdict side (onTunnelVerified) fires once SOCKS is ready.
+        runCatching {
+            adaptiveNet = com.msnguard.vpn.adaptive.AdaptiveSupervisor.onConnectAttempt(
+                this, emptyList())
+        }
+        // Real connect steps for this transport — drives the "· n/N" counter
+        // on the connecting line (and gates the log-driven milestone mapper to
+        // this session's CONNECTING phase). Tor reports a continuous bootstrap
+        // percentage instead, so it gets no step counter.
+        connectStepsTotal = when {
+            currentProtocol.contains("TOR") -> 0
+            currentProtocol.contains("SHARD") -> 4
+            currentProtocol.contains("LANTERN") -> 5
+            currentProtocol.contains("FOXY") -> 5
+            currentProtocol.contains("PSIPHON") -> 4
+            else -> 5 // WireGuard / MASQUE / WoW / MIM and the chain ladder
+        }
         // MTU auto-scan: every connect starts its own scan context — no stale
         // value from the previous tunnel can reach a different transport
         // (MtuAutoScan doc explains why this matters for the chain's per-rung env).
@@ -4665,15 +5841,24 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             .getString(EXIT_COUNTRY_PREF, EXIT_COUNTRY_AUTO)?.trim()?.uppercase(Locale.US)
         sessionExitCountry = wantedCountry?.takeIf { it != EXIT_COUNTRY_AUTO && it.length == 2 }
         exitCountryEvaluated = false
-        // AI MODE (v1.9.7): the preference is only honoured on GOOL (WoW). The
-        // field reports are unambiguous — a manual GB endpoint carried traffic
-        // on WoW and never on MASQUE/WireGuard — and MASQUE cannot even dial a
-        // forced MASQUE peer on a WireGuard port (its port list has no 890).
-        // Latching null here, for any transport but GOOL, is the whole fix:
-        // the chip is GOOL-only in the UI, and this guard is what enforces it
-        // even for a stale pref left by an older build (setAiMode wrote GB
-        // under MASQUE in ≤1.9.6) or a restored backup.
-        if (sessionExitCountry != null && currentProtocol != "GOOL") {
+        // EXIT COUNTRY (Phase 1, rebased to 3.4.5): the chase is honoured on
+        // the plain WARP transports (MASQUE, WireGuard, WoW/GOOL, MiM), not
+        // GOOL-only. It measures the REAL exit IP after the tunnel is up and
+        // rotates the gateway (clear caches → fresh scan) until the exit
+        // matches the chosen country, within the bounded budget below.
+        // Cloudflare is anycast — the country follows the GATEWAY — so a named
+        // pick is best-effort: it succeeds when a policy seed for that country
+        // and transport exists (see RemotePolicy.exitEndpointsFor), otherwise it
+        // rides the rotation budget and keeps whatever edge answers ("a working
+        // tunnel beats a perfect one"). For a GUARANTEED named-country exit use
+        // the Exit-Node chain (a server you own in that country), not anycast.
+        // The over-masque variants stay excluded exactly as upstream found:
+        // gool-over-masque / wireguard-over-masque hand the exit to the masque
+        // carrier, so a forced WG-style seed never handshakes there — latching
+        // null keeps the chase classic-only for them.
+        if (sessionExitCountry != null &&
+            (CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this))
+        ) {
             sessionExitCountry = null
         }
         // PREFERRED-EXIT PIN: the endpoint a previous session verified exits in
@@ -4733,7 +5918,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             // skip of v1.9.6 — the chase now walks the whole policy list
             // (GB, US, IT) in file order before it ever falls back to a scan.
             val triedSeeds = exitSeedHistory.toSet()
-            val seed = RemotePolicy.exitEndpointsFor(this, AI_COUNTRIES, currentProtocol)
+            val seed = RemotePolicy.exitEndpointsFor(this, exitCountryTargets(), currentProtocol)
                 .firstOrNull { it.endpoint !in triedSeeds }
             if (seed != null) {
                 exitPinPeer = seed.endpoint
@@ -4780,7 +5965,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             // it has — a working tunnel beats a perfect one, and this is the
             // same ceiling that stopped the unbounded evening loop in 1.9.6.
             exitRotationsLeft = if (sessionExitCountry != null) {
-                RemotePolicy.exitEndpointsFor(this, AI_COUNTRIES, currentProtocol).size
+                RemotePolicy.exitEndpointsFor(this, exitCountryTargets(), currentProtocol).size
                     .coerceAtLeast(EXIT_ROTATION_BUDGET)
             } else {
                 0
@@ -4790,6 +5975,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // notification would label a fresh tunnel with the previous exit's
         // country until something overwrote it.
         currentCountry = ""
+        currentCountryIso = ""
         // The previous tunnel's exit belongs to the previous tunnel. Cleared here
         // as well as in stopTunnel because a reconnect goes straight from one
         // startTunnel to the next, and a stale address would otherwise be handed
@@ -4895,11 +6081,28 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             return
         }
 
+        // 3.4.59: MASTERDNS is no longer refused in proxy mode — see
+        // startMasterDnsProxy(); the whole MASTERDNS family publishes a real
+        // SOCKS proxy there instead of taking the whole device.
+
         // PSIPHON-OVER-WARP must be tested before the plain PSIPHON branch: its
         // protocol name contains "PSIPHON" too, so the order of these checks is
         // what keeps the chain from being started as an ordinary Psiphon tunnel.
         if (currentProtocol.contains(CHAIN_PROTOCOL_MARKER)) {
             startChainTunnel()
+            return
+        }
+
+        // Lantern's Radiance sidecar owns the tunnel data path (3.4.0): the
+        // service establishes the VpnService TUN, hands its fd to the engine
+        // and the engine's box drives it directly — like the official app.
+        if (currentProtocol.contains("LANTERN")) {
+            if (proxyMode) {
+                connected.set(false)
+                failAndStop("Lantern requires VPN mode — switch Tunnel type back to VPN")
+                return
+            }
+            startLanternTunnel()
             return
         }
 
@@ -4913,6 +6116,17 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
 
         if (currentProtocol.contains("SHARD")) {
             startShardTunnel()
+            return
+        }
+
+        // MASTERDNS (3.4.31): the Go engine owns a local SOCKS5 (127.0.0.1:10886)
+        // and, since 3.4.75, tun2proxy drives the device TUN into it with its
+        // virtual DNS — the same data-path shape as Foxy, with one userspace hop
+        // less than the Hev + mapdns pair it replaced. SlipNet profiles are the
+        // exception and keep Hev and mapdns. The Rust core is never started on
+        // this path.
+        if (currentProtocol.contains("MASTERDNS")) {
+            startMasterDnsTunnel()
             return
         }
 
@@ -5042,6 +6256,24 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                     } else {
                         ConnectionLog.record("Identity relay: $relayProtocol stored")
                     }
+                }
+                // GOOL OVER MASQUE also needs the OUTER masque identity. On a
+                // fresh install — the user never connected with MASQUE, so no
+                // identity was ever provisioned — the engine would register it
+                // directly from the device, and the registration API does not
+                // answer on this network (3.2.40 field log: four 20s timeouts
+                // → watchdog → MTU retry loop); only this relay reaches it.
+                // Classic gool needs no masque identity, so the relay call is
+                // armed-mode only.
+                if (relayProtocol == "gool" &&
+                    (CoreConfig.goolOverMasque(this@MsnGuardVpnService) ||
+                        CoreConfig.wgOverMasque(this@MsnGuardVpnService)) &&
+                    !IdentityProvisioner.hasIdentity(this@MsnGuardVpnService, "masque")) {
+                    val outcome = IdentityRelayClient.provision(this@MsnGuardVpnService, "masque") { stopRequested.get() }
+                    ConnectionLog.record(
+                        if (outcome.success) "Identity relay: masque stored (Gool over MASQUE)"
+                        else "Identity relay: masque unavailable; core will try direct provisioning"
+                    )
                 }
                 NativeCore.attach(this)
                 // PattNG relays the core's own output line by line; an
@@ -5260,6 +6492,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 }
                 CoreConfig.applyEnv(patchedEnv)
                 val addresses = NativeCore.prepare(effectiveConfig)
+                publishProgress(35) // identity/config ready — TUN comes next
                 if (addresses.organization.isNotBlank()) {
                     ConnectionLog.record("Zero Trust organization ${addresses.organization}")
                 }
@@ -5279,7 +6512,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 // Forward chain keeps the existing final Xray listener.
                 val legacyUpstreamPort = if (reverseExitUp) CoreConfig.SOCKS_PORT else if (exitNodeUp) WarpExitManager.SOCKS_PORT else CoreConfig.SOCKS_PORT
                 val legacyFrontUp = activeEngine == TunEnginePref.LEGACY &&
-                    WarpUdpgwFront.start(legacyUpstreamPort)
+                    WarpUdpgwFront.start(legacyUpstreamPort, this@MsnGuardVpnService)
                 // Encrypted DNS: SmartDnsFront answers the device's DNS itself over
                 // DoT/DoH on the WARP egress and relays every other byte to the core.
                 // Only for the engines whose mapdns/fake-ip cannot speak DoT or DoH
@@ -5557,11 +6790,20 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
 
     private fun stopTunnel(notify: Boolean = true, teardownService: Boolean = true) {
         stopRequested.set(true)
+        val stoppingLantern = currentProtocol.contains("LANTERN")
+        if (stoppingLantern) LanternEngine.cancelConnect()
         // The watchdog must go first: it is what turns a teardown into a
         // reconnect, and leaving it armed while we dismantle the data path would
         // make it fire on the wreckage of a session that is deliberately ending.
-        stopWatchdog()
+        if (stoppingLantern) {
+            synchronized(lanternLifecycleLock) { stopWatchdog() }
+        } else {
+            stopWatchdog()
+        }
         stopTorProgressPolling()
+        // 3.4.74: the DNS keepalive belongs to the session being torn down;
+        // every stop path (user disconnect, watchdog, onDestroy) lands here.
+        DnsKeepalive.stop()
         // Clear the session stamp here, not in sendStatus: the reconnect path and
         // onDestroy both call stopTunnel(notify = false), so relying on the
         // DISCONNECTED broadcast left connectedSince set and the next session's
@@ -5580,8 +6822,22 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // Order matters: stop routing first so no more packets enter a tunnel
         // that is being torn down, then stop Psiphon itself.
         SmartDnsFront.stop()
-        TunEngineManager.stop(this)
-        stopTrafficPolling()
+        if (stoppingLantern) {
+            // Keep the complete Lantern TUN/Hev/sidecar teardown atomic with
+            // respect to a worker that may still be establishing the TUN.
+            synchronized(lanternLifecycleLock) {
+                runCatching { TunEngineManager.stop(this) }
+                LanternEngine.disconnectAsync()
+                stopTrafficPolling()
+                runCatching { tun?.close() }
+                tun = null
+                vpnModeActive.set(false)
+                connected.set(false)
+            }
+        } else {
+            TunEngineManager.stop(this)
+            stopTrafficPolling()
+        }
         stopWarpTrafficPolling()
         // Foxy's app-layer sockets (local SOCKS + H2 session) must come down on
         // every disconnect path — they are not owned by NativeCore/TunEngine.
@@ -5658,6 +6914,15 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             return
         }
 
+        if (stoppingLantern) {
+            if (notify) sendStatus(STATUS_DISCONNECTED)
+            if (teardownService) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return
+        }
+
         if (currentProtocol.contains("SHARD")) {
             // Front-end before the process: it holds sockets on xray's port, and
             // tearing xray down first would leave every association reading from a
@@ -5668,6 +6933,54 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             shardStrikes = 0
             shardLastTx = -1L
             shardLastRx = -1L
+            vpnModeActive.set(false)
+            tun?.close()
+            tun = null
+            connected.set(false)
+            if (notify) sendStatus(STATUS_DISCONNECTED)
+            if (teardownService) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return
+        }
+
+        if (currentProtocol.contains("MASTERDNS")) {
+            // 3.4.59: in proxy mode the published front holds the user's port;
+            // stopping it first means a reconnect can bind again immediately,
+            // and the UDP relay threads die with it. Idempotent on the VPN path.
+            ShardSocksFront.stop()
+            // 3.4.79: tun2proxy before the engine, the order WhiteDNS stops in.
+            // It was never stopped on this path at all, so the second connect in
+            // the same process met a worker still owning the TUN fd and, because
+            // the old start() answered `true` to a live loop, believed it had
+            // started a new one. The flag goes with it: leaving it set makes the
+            // watchdog ask a dead session's engine whether it is up.
+            Tun2ProxyEngine.stop()
+            dnsTunnelIsTun2Proxy = false
+            // The Go child process dies here — the EXIT-STOP rule: after
+            // disconnect nothing of this transport may keep running, and the
+            // engine's background resolver health loop is exactly the kind of
+            // waker that must not survive the session. destroyForcibly inside
+            // stop() covers a process ignoring SIGTERM.
+            //
+            // 3.4.83: a connect still waiting for its SOCKS listener holds this
+            // object's monitor (start() is @Synchronized and now waits with no
+            // deadline), so a bare stop() would block this thread until a sweep
+            // that may take minutes finished. cancelStartup() sets the flag
+            // FIRST — the wait loop sees it within its 150 ms poll — and then
+            // stops the engine, so a disconnect during a scan never blocks.
+            MasterDnsEngine.cancelStartup()
+            // 3.4.72: the display scan reads the same list, so it ends with
+            // the session it was describing.
+            DnsDisplayScan.cancel()
+            // 3.4.74: and so does the keepalive — a job outliving its session
+            // would probe a port that belongs to the next connect.
+            DnsKeepalive.stop()
+            // 3.4.51: the SlipNet engines are a child process, so their
+            // listeners, bridge and SSH session all have to come down here —
+            // and stop() is what sends the sidecar its SIGTERM.
+            SlipNetEngine.stop()
             vpnModeActive.set(false)
             tun?.close()
             tun = null
@@ -5869,6 +7182,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         warpListen: String,
         generationAtStart: Int,
     ): Boolean {
+        publishProgress(45) // entering the MTU/TUN ladder — the core runs next
         val storedMtu = MtuConfig.get(this, method)
         // Build ladder: stored → 1500 → Scan result. Deduplicated, in-range only.
         val ladder = mutableListOf<Int>()
@@ -5933,6 +7247,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 CoreConfig.applyEnv(patched)
             }
             val addresses = NativeCore.prepare(effectiveConfig)
+            publishProgress(35) // identity/config ready — TUN comes next
             tun = Builder()
                 .setSession("MSN-GUARD")
                 .setMtu(mtu)
@@ -6150,6 +7465,22 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 repostNotification()
                 sendStatus(STATUS_CONNECTED)
                 ConnectionLog.record("aether SOCKS listener up at " + listenAddress + " — connected")
+                // Adaptive engine, P0 (docs/plans/adaptive-antidpi-engine.md):
+                // observe-only. The oracle probes real targets through this
+                // very listener and feeds the per-network bandit; nothing is
+                // applied to the session yet. Background thread by contract
+                // (we ARE the worker), and it can never throw or block the
+                // connect: the verdict budget is bounded (4×5s + 6s worst case)
+                // and runs after CONNECTED was already reported.
+                runCatching {
+                    val armId = adaptiveArmIdForCurrentSession()
+                    com.msnguard.vpn.adaptive.AdaptiveSupervisor.onTunnelVerified(
+                        this, adaptiveNet, port, armId)
+                }
+                // 3.2.47: the DNS cache's post-connect refresh pass — re-asks
+                // the nearly-expired names before the user opens an app. Purely
+                // additive: it only feeds the cache, never serves an app.
+                WarpUdpgwFront.warmDnsCache()
                 startWatchdog()
                 startWarpTrafficPolling()
                 return true
@@ -6186,6 +7517,8 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                     repostNotification()
                     sendStatus(STATUS_CONNECTED)
                     ConnectionLog.record("aether SOCKS listener up at $listenAddress — connected")
+                    // 3.2.47: see the warm-up note at the other connect site.
+                    WarpUdpgwFront.warmDnsCache()
                     // Now the tunnel exists, so the watchdog has something to
                     // watch. Arming it earlier killed the engine while it was
                     // still registering (see the comment at the startProxy call).
@@ -6228,18 +7561,46 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         }
     }
 
-    private fun sendStatus(status: String, detail: String? = null, progress: Int = -1) {
+    /**
+     * [steps] overrides the stage count this broadcast carries: the default -1
+     * means "this session's [connectStepsTotal]", and 0 means "no stage counter
+     * at all". 3.4.88 uses the 0 form for the resolver scan line, which is a
+     * live measurement rather than one of the connect's five stages — the
+     * Activity appends "· n/N" only when steps > 0, so the scan line reads the
+     * same in both modes.
+     */
+    private fun sendStatus(status: String, detail: String? = null, progress: Int = -1, steps: Int = -1) {
         Log.i(LOG_TAG, "status=$status${detail?.let { " detail=$it" } ?: ""}")
         // Stamp the connect moment here rather than at each call site: there are
         // several paths to CONNECTED (native tunnel ready, Psiphon proxy ready,
         // tun2socks up, reconnect) and every one funnels through sendStatus.
         when (status) {
             STATUS_CONNECTED -> {
+                // "Connected" must mean the routing engine can actually carry
+                // packets. Waiting is capped at ~0.9 s and fails open: the state
+                // is reported either way, so a slow engine can never turn this
+                // into a hung or failed connect.
+                val readinessPort = activeSocksPort
+                if (!TunnelDiagnostics.awaitCoreReady(readinessPort)) {
+                    ConnectionLog.record(
+                        "Readiness: SOCKS $readinessPort not listening after " +
+                            "${TunnelDiagnostics.READINESS_BUDGET_MS}ms — reporting Connected anyway (fail-open)"
+                    )
+                }
                 if (connectedSince == 0L) connectedSince = SystemClock.elapsedRealtime()
+                // One async generate_204 through the tunnel, log only, never a
+                // gate and never retried (see TunnelDiagnostics).
+                TunnelDiagnostics.onConnected(currentProtocol, throughTunnel = vpnModeActive.get())
                 // The quick reconnect is over the moment a session reports connected.
                 // This is the latch's normal end: the scheduled restart cannot clear
                 // it itself without racing the old session's teardown readers.
                 reconnectRequested.set(false)
+                // The notification names the exit country as METHOD-ISO
+                // (MASQUE-IR, LANTERN-NL). The aether core self-reports its
+                // exit (exit_ip event); every OTHER transport needs this
+                // probe-through-the-tunnel to name its exit at all, with the
+                // app open or closed.
+                scheduleExitLabelProbe()
             }
             STATUS_DISCONNECTED, STATUS_FAILED -> connectedSince = 0L
         }
@@ -6249,16 +7610,53 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         if (progress >= 0) connectProgress = progress
         if (status == STATUS_CONNECTED || status == STATUS_DISCONNECTED || status == STATUS_FAILED) {
             connectProgress = -1
+            connectStepsTotal = 0
+            lastConnectingDetail = null
+        } else if (status == STATUS_CONNECTING && detail != null) {
+            lastConnectingDetail = detail
         }
         sendBroadcast(Intent(ACTION_STATUS)
             .setPackage(packageName)
             .putExtra(EXTRA_STATUS, status)
             .putExtra(EXTRA_PROGRESS, connectProgress)
+            .putExtra(EXTRA_STEPS, if (steps >= 0) steps else connectStepsTotal)
             .apply { detail?.let { putExtra(EXTRA_DETAIL, it) } })
+        // 3.4.23: remember the edge at the exact moment it is broadcast. If
+        // the UI is stopped (screen off) its receiver is unregistered and this
+        // broadcast lands on nobody — lastServiceStatus is what the activity
+        // reads back on resume to replay the missed edge through the same
+        // verification gate the broadcast would have fed.
+        TunnelStatus.lastServiceStatus = status
         TileService.requestListeningState(
             this,
             ComponentName(this, MsnGuardTileService::class.java),
         )
+    }
+
+    /**
+     * Maps the aether core's own log lines to real connect progress for the
+     * WARP family (WireGuard/MASQUE/WoW/MIM). PURELY COSMETIC — nothing here
+     * feeds a decision; a missed or late line only leaves the bar where it
+     * was. Guarded to CONNECTING-only and monotonic, so an out-of-order line
+     * cannot move the bar backwards.
+     */
+    private fun reportCoreConnectMilestone(message: String) {
+        if (connectStepsTotal <= 0 || connected.get() || stopRequested.get()) return
+        val pct = when {
+            message.contains("identity ready") -> 55
+            message.contains("verifying cached gateway") ||
+                message.contains("scan mode=") ||
+                message.contains("hunting for a working") -> 60
+            message.contains("selected V2 gateway") ||
+                message.contains("using cloudflare edge") ||
+                message.contains("connect-ip status: 200") ||
+                message.contains("tls established") -> 80
+            message.contains("exposing socks5") -> 90
+            message.contains("socks5 server listening") ||
+                message.contains("s0 listener up") -> 95
+            else -> return
+        }
+        if (pct > connectProgress) publishProgress(pct)
     }
 
     /**
@@ -6270,7 +7668,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
      */
     private fun publishProgress(percent: Int) {
         if (percent == connectProgress) return
-        sendStatus(STATUS_CONNECTING, null, percent)
+        sendStatus(STATUS_CONNECTING, lastConnectingDetail, percent)
     }
 
     /**
@@ -6566,7 +7964,16 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         val direct = when (currentProtocol) {
             "MASQUE" -> readLastconnPeer(File(filesDir, "aether-masque-lastconn.toml"))
             "WIREGUARD" -> readLastconnPeer(coreLastconnFile("wireguard"))
-            "GOOL" -> readLastconnPeer(coreLastconnFile("gool"))
+            // Gool-over-masque runs on the masque identity (aether-masque.toml),
+            // so run_masque saves the working gateway into the masque lastconn
+            // — the classic aether-gool-lastconn.toml belongs to the
+            // wireguard-in-wireguard run and stays untouched by that mode.
+            "GOOL" -> readLastconnPeer(
+                // Either carrier card arms the masque run (3.2.45): the
+                // gateway then lives in the masque lastconn.
+                if (CoreConfig.goolOverMasque(this) || CoreConfig.wgOverMasque(this)) File(filesDir, "aether-masque-lastconn.toml")
+                else coreLastconnFile("gool")
+            )
             "MIM" -> readLastconnPeer(coreLastconnFile("mim"))
             else -> ""
         }
@@ -6732,6 +8139,100 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
      * on proxy mode, where rotating would kill a listener another device is
      * actively using over the LAN.
      */
+    // ── Exit country label for the notification (METHOD-ISO) ────────────────
+
+    /**
+     * The local SOCKS listener of the live transport, mirrored from the
+     * activity's socksPort() so both measurements always agree. -1 when no
+     * listener exists for the current shape (e.g. the aether core in native
+     * TUN mode, which self-reports its exit via the exit_ip event instead).
+     */
+    private fun exitProbeSocksPort(): Int = when {
+        TorManager.isTorActive -> TorManager.FRONT_SOCKS_PORT
+        currentProtocol.contains("LANTERN") && LanternEngine.isRunning -> LanternEngine.SOCKS_PORT
+        com.msnguard.vpn.foxy.FoxyTunnel.isRunning -> com.msnguard.vpn.foxy.FoxyTunnel.SOCKS_PORT
+        WarpExitManager.isRunning ->
+            if (WarpUdpgwFront.isRunning) WarpUdpgwFront.LISTEN_PORT else WarpExitManager.SOCKS_PORT
+        ShardSocksFront.isRunning -> ShardSocksFront.LISTEN_PORT
+        // 3.4.80: on the VPN path the DNS engines publish their own SOCKS
+        // listener (MasterDnsEngine.PORT, and SlipNet's bridge on the same
+        // number). This used to fall through to CoreConfig.SOCKS_PORT = 1819,
+        // where nothing listens on this transport, so all four probe attempts
+        // failed silently and the exit IP/country stayed blank.
+        currentProtocol.contains("MASTERDNS") && !TunnelStatus.isProxyMode -> MasterDnsEngine.PORT
+        TunnelStatus.isProxyMode -> CoreConfig.proxyListenPort(this)
+        else -> CoreConfig.SOCKS_PORT
+    }
+
+    /**
+     * One probe THROUGH the tunnel: geojs's ip/geo.json answers with both the
+     * exit address and its country, asked from the exit itself, so it works
+     * even when carrier-direct geo lookups are blocked — and it is the only
+     * source for transports whose core never reports an exit (Lantern, Tor,
+     * SHARD, Foxy). Runs on [exitGeoExecutor]; every write is generation-
+     * guarded so a late answer cannot label the next session.
+     */
+    private fun probeExitLabelOnce(generation: Int): Boolean {
+        if (generation != sessionGeneration) return false
+        if (currentCountryIso.isNotBlank()) return true
+        val port = exitProbeSocksPort()
+        if (port <= 0) return false
+        val proxy = java.net.Proxy(
+            java.net.Proxy.Type.SOCKS,
+            java.net.InetSocketAddress("127.0.0.1", port),
+        )
+        return try {
+            val connection = java.net.URL("https://get.geojs.io/v1/ip/geo.json")
+                .openConnection(proxy) as java.net.HttpURLConnection
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 5_000
+            try {
+                if (connection.responseCode !in 200..299) return false
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val geo = org.json.JSONObject(body)
+                val ip = geo.optString("ip", "")
+                val code = geo.optString("country_code", "").trim().uppercase()
+                if (code.length == 2 && generation == sessionGeneration && currentCountryIso.isBlank()) {
+                    currentCountryIso = code
+                    if (ip.isNotBlank() && currentVpnIp.isBlank()) currentVpnIp = ip
+                    ConnectionLog.record("Exit country: ${PsiphonRegions.name(code)} ($code), probed through the tunnel")
+                    repostNotification()
+                    true
+                } else false
+            } finally {
+                connection.disconnect()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Retry ladder for the exit label: CONNECTED is broadcast the moment the
+     * data path is up, but the local listeners and the tunnel itself need a
+     * moment before a probe through them can succeed. A few attempts spread
+     * over the first minute settle it; every attempt is a no-op once any
+     * source (exit_ip, Psiphon's report, the activity, a previous probe) has
+     * already named the exit.
+     */
+    private fun scheduleExitLabelProbe() {
+        val generation = sessionGeneration
+        val delays = longArrayOf(2_000L, 8_000L, 20_000L, 45_000L)
+        for (delay in delays) {
+            runCatching {
+                ladderScheduler.schedule({
+                    if (generation != sessionGeneration || !TunnelStatus.isActive()) return@schedule
+                    if (currentCountryIso.isNotBlank()) return@schedule
+                    runCatching {
+                        exitGeoExecutor.execute {
+                            probeExitLabelOnce(generation)
+                        }
+                    }
+                }, delay, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
     private fun evaluateExitCountry(ip: String) {
         val wanted = sessionExitCountry ?: return
         if (exitCountryEvaluated) return
@@ -6780,11 +8281,12 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 ConnectionLog.record("Exit country unknown; leaving the tunnel as it is")
                 return@execute
             }
-            // AI Mode accepts ANY of the AI countries (v1.9.7): GB, US and IT
-            // exits all open Gemini, and the seed walk tries them in policy
-            // order. The verdict matches as soon as the measured exit lands
-            // in one of them — the pin is then banked for the next connect.
-            if (actual == wanted || (sessionExitCountry != null && actual in AI_COUNTRIES)) {
+            // The verdict is STRICT for a chosen country: the chase succeeded
+            // only when the measured exit equals the wanted code (the old AI
+            // set accepted GB/US/IT interchangeably, which would mark a DE pick
+            // satisfied by a GB exit). Unknown was handled above — a working,
+            // unmeasured tunnel is left alone.
+            if (actual == wanted) {
                 ConnectionLog.record("Exit country $actual matches the preference")
                 // On a pinned session the lastconn files are NOT this session's
                 // endpoint — the core does not save a forced peer — so the pin
@@ -6890,6 +8392,12 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
     private fun startAsForeground() {
         val manager = getSystemService(NotificationManager::class.java)
         ensureNotificationChannel(manager)
+        // A fresh session starts unverified: until the activity's gate proves
+        // payload crosses, the row may only ever say "Connecting…" — a stale
+        // verified flag from the previous session would flip it to
+        // "VPN connected" at the first mid-connect repost.
+        TunnelStatus.uiVerifying = false
+        TunnelStatus.sessionVerified = false
         val cancelIntent = Intent(this, MsnGuardVpnService::class.java).apply { action = ACTION_CANCEL_CONNECT }
         val cancelPendingIntent = PendingIntent.getService(
             this, 5, cancelIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -7002,27 +8510,13 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             this, 3, pauseIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // Second line: what is carrying the traffic and where it comes out.
-        // Byte counters and speed are deliberately gone from here — see
-        // [updateTrafficNotification] for why they were the cause of the
-        // lock-screen wakeups, not just clutter.
+        // Second line: the method and its exit country (MASQUE-IR, LANTERN-NL).
+        // The ISO code is the notification's currency — it comes from the
+        // core's exit_ip event, Psiphon's region report, the activity's
+        // lookup, or the service's own probe through the tunnel, so every
+        // transport can name its exit even with the app closed.
         val method = prettyProtocol()
-        // SHARD names no country at all, by request: its pool is public and a node's
-        // advertised country is the publisher's label, not a measurement, so the two
-        // letters were being read as a promise about where the exit is. The other
-        // five transports keep theirs — Psiphon reports its region from the tunnel
-        // itself and the WARP/Tor paths get theirs from the activity's geolocation
-        // lookup, both of which describe the exit that is actually carrying traffic.
-        //
-        // Suppressed here rather than at the source: the active node's country is
-        // still what the main screen shows, and it belongs there. This is a
-        // notification-only decision.
-        val country = if (currentProtocol.contains("SHARD")) {
-            ""
-        } else {
-            currentCountry
-        }
-        val subtitle = if (country.isNotBlank()) "$method • $country" else method
+        val subtitle = if (currentCountryIso.isNotBlank()) "$method-$currentCountryIso" else method
 
         // Proxy mode must not claim "VPN connected": nothing is tunnelled device-wide,
         // and a user who reads that and then finds Chrome on their real IP would be
@@ -7037,6 +8531,13 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         val title = when {
             isPaused -> Strings.t("Paused")
             proxyMode -> Strings.tf("SOCKS proxy on %s", CoreConfig.proxyListenPort(this))
+            // 3.2.44: the row must not claim a tunnel the screen is still
+            // proving. The service's handshake edge and the UI's verification
+            // gate are different moments by design — the gate exists to catch
+            // handshake-only tunnels — so while the activity is verifying, the
+            // row holds "Connecting…" exactly like the dial. When no activity
+            // is verifying (app closed), it falls back to the handshake edge.
+            TunnelStatus.uiVerifying && !TunnelStatus.sessionVerified -> Strings.t("Connecting…")
             else -> Strings.t("VPN connected")
         }
 
@@ -7079,7 +8580,7 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // `when` is derived by mapping the elapsedRealtime stamp we already keep
         // onto wall-clock time; using System.currentTimeMillis() directly would
         // restart the displayed timer on every repost.
-        if (connectedSince > 0L) {
+        if (connectedSince > 0L && !TunnelStatus.uiVerifying) {
             val elapsed = SystemClock.elapsedRealtime() - connectedSince
             builder.setWhen(System.currentTimeMillis() - elapsed)
                 .setUsesChronometer(true)
@@ -7103,6 +8604,10 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
      * Tor over WARP has no marker in [currentProtocol] — the chain is decided from
      * the preference, not the config string — so [chainMode] is what distinguishes
      * it here.
+     *
+     * 3.4.65: a DNS connection is named after its own method — StormDNS,
+     * CottenDNS, DNSTT, Soar and the rest — read from the active config, not
+     * after the marker all of them share ([DnsMethodName]).
      */
     private fun prettyProtocol(): String = when {
         currentProtocol.contains(CHAIN_PROTOCOL_MARKER) -> Strings.t("Psiphon over WARP")
@@ -7121,8 +8626,22 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         currentProtocol.contains("MIM") -> Strings.t("Masque over Masque")
         currentProtocol.contains("MASQUE") -> Strings.t("MASQUE")
         currentProtocol.contains("WIREGUARD") -> Strings.t("WireGuard")
+        // A WireGuard connect armed with the masque carrier runs the engine's
+        // gool path (that is the whole point of the mapping), so the label
+        // would say WoW over a WireGuard session — name what the user picked.
+        currentProtocol.contains("GOOL") && CoreConfig.wgOverMasque(this) -> Strings.t("WireGuard")
         currentProtocol.contains("GOOL") -> Strings.t("WARP-on-WARP")
         currentProtocol.isBlank() -> Strings.t("Tunnel")
+        // 3.4.65: every DNS method shares the one marker MASTERDNS, so
+        // title-casing it told the user "MasterDns" whichever method was
+        // carrying the tunnel. The name comes from the active config's engine
+        // instead; engineLabel already returns the translated name.
+        DnsMethodName.isDns(currentProtocol) -> {
+            val configId = runCatching { profiled().getString(MASTERDNS_ACTIVE_CONFIG, "") }
+                .getOrNull().orEmpty()
+            val engine = MasterDnsConfigs.byId(this, configId)?.engine
+            DnsMethodName.displayName(engine, Strings.t("MasterDNS"))
+        }
         else -> currentProtocol.lowercase().replaceFirstChar { it.uppercase() }
     }
 
@@ -7273,9 +8792,16 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             ranges.add(1, "172.16.0.0/12")
         }
         val tunCidr = tun?.let { "${it.subnet}/${it.prefixLength}" }
+        val tunAddress = tun?.ipAddress
         var skipped = false
         ranges.forEach { cidr ->
-            if (cidr == tunCidr) {
+            // 3.4.75: an exact match was the only case that was kept on the
+            // tunnel. The DNS transport's interface is 172.19.0.1/30 — inside
+            // the 172.16.0.0/12 range below, but not equal to it — so the old
+            // test would have excluded the tunnel's own address and left a
+            // device with a VPN interface nothing could reach. Any range that
+            // CONTAINS the interface address is the same case, and is kept.
+            if (cidr == tunCidr || (tunAddress != null && cidrContains(cidr, tunAddress))) {
                 skipped = true
                 return@forEach
             }
@@ -7307,6 +8833,30 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
     private fun iranBypassEnabled(): Boolean = profiled().getBoolean(IRAN_BYPASS_PREF, false)
 
     /**
+     * True when [address] falls inside [cidr] ("10.0.0.0/8").
+     *
+     * Bit-wise rather than string-wise: the question is only ever asked about
+     * the TUN's own address, and a wrong answer here silently cuts the tunnel
+     * out of its own routing table. A malformed CIDR answers false, which keeps
+     * the route exclusion (the conservative side).
+     */
+    private fun cidrContains(cidr: String, address: String): Boolean = runCatching {
+        val network = cidr.substringBefore('/')
+        val prefix = cidr.substringAfter('/', "0").toInt()
+        val net = java.net.InetAddress.getByName(network).address
+        val host = java.net.InetAddress.getByName(address).address
+        if (net.size != host.size || prefix !in 0..(net.size * 8)) return@runCatching false
+        val whole = prefix / 8
+        for (i in 0 until whole) {
+            if (net[i] != host[i]) return@runCatching false
+        }
+        val rest = prefix % 8
+        if (rest == 0) return@runCatching true
+        val mask = (0xFF shl (8 - rest)) and 0xFF
+        (net[whole].toInt() and mask) == (host[whole].toInt() and mask)
+    }.getOrDefault(false)
+
+    /**
      * "Bypass Iran" — send Iranian destinations around the tunnel entirely.
      *
      * Done at the Android VPN layer, not inside any transport. [excludeRoute]
@@ -7334,43 +8884,93 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             ConnectionLog.record("Iran bypass uses system local routes on Android 12 and older")
             return this
         }
-        var applied = 0
+        var appliedV4 = 0
+        var appliedV6 = 0
         var skipped = 0
-        assets.open("geoip-iran.cidr").bufferedReader().use { reader ->
-            reader.forEachLine { line ->
-                val cidr = line.trim()
-                if (cidr.isEmpty() || cidr.startsWith('#')) return@forEachLine
-                val (address, prefix) = cidr.split('/')
-                val prefixValue = prefix.toIntOrNull() ?: return@forEachLine
-                try {
-                    val prefixObj = IpPrefix(InetAddress.getByName(address), prefixValue)
-                    // Never exclude RFC1918/private space. The tun2socks transports
-                    // (SHARD, Psiphon, Tor) put the TUN itself on 10/8, 172.16/12 or
-                    // 192.168/16, and a geo file for Iran has no business carrying
-                    // them — but if it does, excluding it blackholes the tunnel's
-                    // own address plan and the connect dies in verification.
-                    // geoip-iran.cidr shipped 10.0.0.0/8 and broke every SHARD connect.
-                    val isPrivate = when (val raw = prefixObj.address.address) {
-                        byteArrayOf() -> false
-                        else -> raw.size == 4 && (
-                            (raw[0] == 10.toByte()) ||
-                                (raw[0] == 172.toByte() && raw[1] in 16..31) ||
-                                (raw[0] == 192.toByte() && raw[1] == 168.toByte())
-                            )
-                    }
-                    if (isPrivate || prefixObj.prefixLength <= 7) {
+        runCatching {
+            assets.open("geoip-iran.cidr").bufferedReader().use { reader ->
+                reader.forEachLine { line ->
+                    val cidr = line.trim()
+                    if (cidr.isEmpty() || cidr.startsWith('#')) return@forEachLine
+                    try {
+                        // split/parse must stay INSIDE the try: one malformed line
+                        // used to throw out of the whole TUN construction and kill
+                        // the connect. A bad line is now just one skipped range.
+                        val slash = cidr.indexOf('/')
+                        if (slash <= 0 || slash == cidr.lastIndex) {
+                            skipped++
+                            return@forEachLine
+                        }
+                        val address = cidr.substring(0, slash).trim()
+                        val prefixValue = cidr.substring(slash + 1).trim().toIntOrNull()
+                        if (address.isEmpty() || prefixValue == null) {
+                            skipped++
+                            return@forEachLine
+                        }
+                        val prefixObj = IpPrefix(InetAddress.getByName(address), prefixValue)
+                        if (isNeverExcluded(prefixObj)) {
+                            skipped++
+                            return@forEachLine
+                        }
+                        excludeRoute(prefixObj)
+                        if (prefixObj.address is java.net.Inet6Address) appliedV6++ else appliedV4++
+                    } catch (e: Exception) {
                         skipped++
-                        return@forEachLine
                     }
-                    excludeRoute(prefixObj)
-                    applied++
-                } catch (e: Exception) {
-                    skipped++
                 }
             }
+        }.onFailure {
+            // Missing or unreadable asset: keep the connect exactly as it was
+            // without a bypass list (no exclusion, no crash).
+            ConnectionLog.record("Iran bypass list unavailable: ${it.message ?: it::class.simpleName}")
         }
-        ConnectionLog.record("Iran bypass active: $applied IPv4 ranges excluded, $skipped unparseable")
+        ConnectionLog.record(
+            "Iran bypass active: $appliedV4 IPv4 + $appliedV6 IPv6 ranges excluded, $skipped skipped"
+        )
         return this
+    }
+
+    /**
+     * Address space that must never become an `excludeRoute` throw route.
+     *
+     * The tun2socks transports (SHARD, Psiphon, Tor) put the TUN itself on 10/8,
+     * 172.16/12 or 192.168/16 and Foxy's mapdns answers live in 100.64/10 —
+     * excluding any of those blackholes the tunnel's own address plan and the
+     * connect dies in verification (the shipped geo file once carried
+     * 10.0.0.0/8 and broke every SHARD connect). IPv6 needs the same care: a ULA
+     * or link-local exclusion would blackhole the IPv6 tunnel address, and
+     * documentation space has no business in a geo list at all.
+     */
+    private fun isNeverExcluded(prefix: IpPrefix): Boolean {
+        val raw = prefix.address.address
+        if (prefix.prefixLength <= 7) return true
+        if (raw.size == 4) {
+            val a = raw[0].toInt() and 0xFF
+            val b = raw[1].toInt() and 0xFF
+            return a == 0 ||                                   // 0/8 this network
+                a == 10 ||                                     // RFC1918
+                (a == 100 && b in 64..127) ||                  // 100.64/10 CGNAT / mapdns
+                a == 127 ||                                    // loopback
+                (a == 169 && b == 254) ||                      // link-local
+                (a == 172 && b in 16..31) ||                   // RFC1918
+                (a == 192 && b == 168) ||                      // RFC1918
+                a >= 224                                       // multicast + reserved
+        }
+        if (raw.size != 16) return false
+        val first = raw[0].toInt() and 0xFF
+        val second = raw[1].toInt() and 0xFF
+        return when {
+            prefix.prefixLength == 128 -> prefix.address.isAnyLocalAddress ||
+                prefix.address.isLoopbackAddress
+            (first and 0xFE) == 0xFC -> true                   // fc00::/7 unique local
+            first == 0xFE && (second and 0xC0) == 0x80 -> true // fe80::/10 link-local
+            first == 0xFE && (second and 0xC0) == 0xC0 -> true // fec0::/10 site-local
+            first == 0xFF -> true                              // ff00::/8 multicast
+            first == 0x20 && second == 0x01 &&
+                (raw[2].toInt() and 0xFF) == 0x0D &&
+                (raw[3].toInt() and 0xFF) == 0xB8 -> true      // 2001:db8::/32 documentation
+            else -> false
+        }
     }
 
     private fun Builder.applyTunnelAddresses(addresses: NativeCore.TunnelAddresses): Builder {
@@ -7467,16 +9067,19 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 "DNS: engine=$engine → virtual resolver ${CoreConfig.SMART_DNS_RESOLVER} " +
                     "(encrypted DNS is answered in-process over the tunnel)"
             )
+            TunnelDiagnostics.noteDnsMode("virtual resolver")
             return this
         }
         if (engine == TunEnginePref.HEV) {
             runCatching { addDnsServer(java.net.InetAddress.getByName(HevEngine.MAP_DNS_ADDRESS)) }
             ConnectionLog.record("DNS: engine=Hev → mapdns ${HevEngine.MAP_DNS_ADDRESS} only (custom resolvers go to the core)")
+            TunnelDiagnostics.noteDnsMode("mapdns")
             return this
         }
         if (engine == TunEnginePref.ZEPTUN) {
             runCatching { addDnsServer(java.net.InetAddress.getByName(HevEngine.MAP_DNS_ADDRESS)) }
             ConnectionLog.record("DNS: engine=Zeptun → mapdns ${HevEngine.MAP_DNS_ADDRESS} only (custom resolvers go to the engine)")
+            TunnelDiagnostics.noteDnsMode("mapdns")
             return this
         }
         val raw = JSONObject(config).optString("dns_servers").trim()
@@ -7516,7 +9119,37 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // Iran-only resolver (e.g. 111.88.96.50) is asked via the tunnel.
         // Public fallback stays behind it so DNS still answers when the
         // custom resolver is unreachable from a foreign egress.
-        customs.forEach { runCatching { addDnsServer(it) } }
+        //
+        // A resolver that answers NOTHING is different: Android stalls the whole
+        // lookup on it (and so does its generate_204 validation probe), which is
+        // the persistent "!" and the slow first page. One bounded liveness probe
+        // before the interface is published is enough to demote the dead ones for
+        // THIS connection only — the saved config is never touched, and the next
+        // connect starts from the user's order again.
+        var aliveCustoms: List<java.net.InetAddress> = customs
+        var demotedCustoms: List<java.net.InetAddress> = emptyList()
+        if (customs.isNotEmpty()) {
+            val assessment = TunnelDnsHealth.assess(customs)
+            ConnectionLog.record("DNS health: ${assessment.describe()}")
+            // Demote only when there is somewhere better to go: with no live
+            // public fallback, a slow custom resolver is still better than none.
+            if (assessment.dead.isNotEmpty() && assessment.fallbackAlive) {
+                val dead = assessment.dead.toSet()
+                aliveCustoms = customs.filter { (it.hostAddress ?: it.toString()) !in dead }
+                demotedCustoms = customs.filter { (it.hostAddress ?: it.toString()) in dead }
+                ConnectionLog.record(
+                    "DNS: moved ${demotedCustoms.size} unresponsive resolver(s) behind the public " +
+                        "fallbacks for this connection: " +
+                        demotedCustoms.joinToString(", ") { it.hostAddress ?: it.toString() }
+                )
+            } else if (assessment.dead.isNotEmpty()) {
+                ConnectionLog.record(
+                    "DNS: no public fallback answered either — keeping the custom order untouched " +
+                        "(a slow resolver is still better than none)"
+                )
+            }
+        }
+        aliveCustoms.forEach { runCatching { addDnsServer(it) } }
         val fallback = listOf("1.1.1.1", "8.8.8.8")
         fallback.forEach { ip ->
             if (customs.none { it.hostAddress == ip }) runCatching { addDnsServer(java.net.InetAddress.getByName(ip)) }
@@ -7525,10 +9158,14 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             if (customs.none { it.hostAddress == "2606:4700:4700::1111" }) runCatching { addDnsServer(java.net.InetAddress.getByName("2606:4700:4700::1111")) }
             if (customs.none { it.hostAddress == "2001:4860:4860::8888" }) runCatching { addDnsServer(java.net.InetAddress.getByName("2001:4860:4860::8888")) }
         }
+        demotedCustoms.forEach { runCatching { addDnsServer(it) } }
         if (customs.isNotEmpty()) {
-            ConnectionLog.record("DNS: custom ${customs.joinToString(", ") { it.hostAddress ?: it.toString() }} + fallback")
+            val order = (aliveCustoms + demotedCustoms).joinToString(", ") { it.hostAddress ?: it.toString() }
+            ConnectionLog.record("DNS: custom $order + fallback, engine=$engine")
+            TunnelDiagnostics.noteDnsMode("custom+fallback")
         } else {
-            ConnectionLog.record("DNS: TUN public resolvers")
+            ConnectionLog.record("DNS: TUN public resolvers, engine=$engine")
+            TunnelDiagnostics.noteDnsMode("public")
         }
         return this
     }
@@ -7537,8 +9174,24 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
 // ── ConnectionLog ──
 
 object ConnectionLog {
-    private const val MAX_ENTRIES = 100
-    private const val MAX_FILE_BYTES = 256 * 1024L
+    /**
+     * 3.4.81: 1,000, not 100. The log page is the only place a user can see what
+     * a connect did, and 100 entries covered seconds of a MasterDNS session —
+     * before the 3.4.81 summary a single pool line could fill five of them. A
+     * thousand holds a whole connect, and the renderer still builds one plain
+     * TextView — the engine's per-line clamp is what keeps that affordable, and
+     * it stays where it is.
+     */
+    private const val MAX_ENTRIES = 1000
+
+    /**
+     * 3.4.81: 2 MB, not 256 KB. A five-minute session's export was arriving as
+     * its last 16 seconds because the mirror filled and the rotation kept only
+     * the newer half. 2 MB holds a long session including the boot lines the
+     * diagnosis needs — the beginning of the connect, which was exactly what was
+     * missing from the 3.4.80 log.
+     */
+    private const val MAX_FILE_BYTES = 2L * 1024 * 1024
     private val entries = ArrayDeque<String>()
     private var sink: java.io.File? = null
 
@@ -7602,6 +9255,18 @@ object ConnectionLog {
         if (versionStamp.isNotEmpty() && previous != versionStamp) {
             runCatching { stampFile.writeText(versionStamp) }
         }
+        // Restore the in-memory buffer from the mirror: after the process is
+        // killed (tile connect, always-on VPN) the log screen used to open
+        // EMPTY even though the file held the whole dead session — only
+        // COPY/SHARE read it. Same freshness rules as bind: a mirror from
+        // another version is already gone, so whatever is here is ours.
+        if (entries.isEmpty() && file.exists()) {
+            runCatching {
+                val lines = file.useLines { seq -> seq.filter { it.isNotBlank() }.toList() }
+                val tail = if (lines.size > MAX_ENTRIES) lines.takeLast(MAX_ENTRIES) else lines
+                tail.forEach { entries.addLast(it) }
+            }
+        }
     }
 
     @Synchronized
@@ -7615,6 +9280,20 @@ object ConnectionLog {
         if (entries.size == MAX_ENTRIES) entries.removeFirst()
         entries.addLast(line)
         runCatching { sink?.appendText(line + "\n") }
+            // Cap the mirror OUTSIDE bind() too: bind only runs when the
+            // activity opens, so a long service-only session (tile connect,
+            // always-on VPN) grew connection.log without limit. Rotate at
+            // MAX_FILE_BYTES by keeping the newer half.
+            .also {
+                val f = sink
+                if (f != null && f.exists() && f.length() > MAX_FILE_BYTES) {
+                    runCatching {
+                        val lines = f.useLines { seq -> seq.toList() }
+                        val keep = lines.drop(lines.size / 2)
+                        f.writeText(keep.joinToString("\n", postfix = "\n"))
+                    }
+                }
+            }
     }
 
     @Synchronized

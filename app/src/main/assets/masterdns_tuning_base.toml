@@ -1,0 +1,149 @@
+# MasterDnsVPN-compatible tuning base — StormDNS engine (3.4.34).
+#
+# The user's DNS-client settings list maps to the StormDNS fork of
+# MasterDnsVPN (github.com/iampedii/StormDNS @74385bc,
+# MIT): it splits upload/download packet duplication, adds the TX channel,
+# the resolver UDP pool, stream/orphan queue capacities, the DNS fragment
+# store, the ping watchdog, and a separate logs-phase MTU scan. The session
+# protocol is byte-compatible with the stock MasterDnsVPN server (init 10B /
+# accept first 7B / verify code at [3:7] / compression pair nibbles), so the
+# existing server needs no change.
+#
+# Identity keys (DOMAINS/KEY/METHOD/LISTEN/AUTH/LOCAL_DNS_*) are owned by the
+# app and prepended at runtime; the user's Advanced TOML overrides anything
+# here (filterReserved strips only the identity keys).
+
+# --- Balancing / duplication (network tuning) ---
+RESOLVER_BALANCING_STRATEGY = 3
+UPLOAD_PACKET_DUPLICATION_COUNT = 4
+UPLOAD_SETUP_PACKET_DUPLICATION_COUNT = 4
+DOWNLOAD_PACKET_DUPLICATION_COUNT = 8
+DOWNLOAD_SETUP_PACKET_DUPLICATION_COUNT = 8
+STREAM_RESOLVER_FAILOVER_RESEND_THRESHOLD = 1
+STREAM_RESOLVER_FAILOVER_COOLDOWN = 0.5
+RECHECK_INACTIVE_SERVERS_ENABLED = true
+AUTO_DISABLE_TIMEOUT_SERVERS = true
+# 3.4.84 (work 5): back to 3.4.35's window — the version whose download kept up
+# with upload. 20 s disabled a resolver after a shorter run of timeouts, and the
+# 3.4.82/3.4.83 field logs show the pool churning 363 disables in 8 minutes.
+AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS = 30.0
+BASE_ENCODE_DATA = false
+
+# --- HTTP proxy / traffic warm-up / auto-tune (3.4.73: WhiteDNS parity) ---
+# These three groups are what WhiteDNS 1.6.17 writes into its StormDNS TOML.
+# The vendored engine build has no such features (its config struct has no
+# fields for them), and BurntSushi's decoder ignores unknown keys, so they are
+# inert here: written for parity, harmless when absent from the binary.
+HTTP_PROXY_ENABLED = true
+HTTP_PROXY_PORT = 10887
+TRAFFIC_WARMUP_ENABLED = true
+TRAFFIC_WARMUP_PROBE_COUNT = 4
+TRAFFIC_KEEPALIVE_INTERVAL_SECONDS = 2
+AUTO_TUNE_ENABLED = false
+
+# --- Compression (negotiated in session-init with the server) ---
+UPLOAD_COMPRESSION_TYPE = 3
+DOWNLOAD_COMPRESSION_TYPE = 3
+# 3.4.80: COMPRESSION_MIN_SIZE is deliberately absent. WhiteDNS's live TOML
+# never writes it, so the engine's own default (100) applies; the value 120 we
+# used to write switched upload compression OFF at exactly a 120-byte synced
+# upload MTU, which the scan can produce.
+
+# --- MTU bounds ---
+MIN_UPLOAD_MTU = 120
+MIN_DOWNLOAD_MTU = 320
+MAX_UPLOAD_MTU = 200
+MAX_DOWNLOAD_MTU = 4000
+
+# --- Resolver MTU scan (first connection) ---
+MTU_TEST_RETRIES_RESOLVERS = 3
+MTU_TEST_TIMEOUT_RESOLVERS = 1.5
+# 3.4.81: 50, not 32. The editor's own field has always defaulted to 50 and
+# WhiteDNS shows 50; a 32 here meant the base and the editor disagreed, and an
+# unsaved config scanned slower than the one the user was promised.
+MTU_TEST_PARALLELISM_RESOLVERS = 50
+
+# --- Logs MTU scan (fast start from scan logs) ---
+MTU_TEST_RETRIES_LOGS = 3
+MTU_TEST_TIMEOUT_LOGS = 1.5
+# 3.4.84 (work 2): MTU_TEST_PARALLELISM_LOGS is deliberately absent, like
+# COMPRESSION_MIN_SIZE. A fixed 32 here outranked the user's "Parallel MTU
+# tests" field on every boot-from-logs scan (the app wrote the field's value
+# under MTU_TEST_PARALLELISM_RESOLVERS only, the base then supplied 32 for the
+# logs scan). Both keys are now written from the user's one value at render
+# time — see MasterDnsTuning.render — and the engine's own default (32) applies
+# only when a config carries neither.
+
+# --- Background rechecks ---
+# 3.4.74: recheck/failover back on WhiteDNS's values (the engine's defaults).
+RECHECK_INACTIVE_INTERVAL_SECONDS = 30.0
+RECHECK_SERVER_INTERVAL_SECONDS = 1.0
+RECHECK_BATCH_SIZE = 32
+
+# --- Runtime workers, queues and timers ---
+RX_TX_WORKERS = 4
+TUNNEL_PROCESS_WORKERS = 4
+TUNNEL_PACKET_TIMEOUT_SECONDS = 4.0
+DISPATCHER_IDLE_POLL_INTERVAL_SECONDS = 0.03
+TX_CHANNEL_SIZE = 1024
+RX_CHANNEL_SIZE = 1024
+RESOLVER_UDP_CONNECTION_POOL_SIZE = 128
+STREAM_QUEUE_INITIAL_CAPACITY = 256
+ORPHAN_QUEUE_INITIAL_CAPACITY = 128
+DNS_RESPONSE_FRAGMENT_STORE_CAPACITY = 512
+MAX_ACTIVE_STREAMS = 2048
+LOCAL_HANDSHAKE_TIMEOUT_SECONDS = 30.0
+SOCKS_UDP_ASSOCIATE_READ_TIMEOUT_SECONDS = 30.0
+CLIENT_TERMINAL_STREAM_RETENTION_SECONDS = 45.0
+CLIENT_CANCELLED_SETUP_RETENTION_SECONDS = 120.0
+SESSION_INIT_RETRY_BASE_SECONDS = 1.0
+SESSION_INIT_RETRY_STEP_SECONDS = 1.0
+SESSION_INIT_RETRY_LINEAR_AFTER = 5
+SESSION_INIT_RETRY_MAX_SECONDS = 60.0
+SESSION_INIT_BUSY_RETRY_INTERVAL_SECONDS = 60.0
+
+# --- Reliability ---
+PING_WATCHDOG_TIMEOUT_SECONDS = 60.0
+STATS_REPORT_INTERVAL_SECONDS = 1.0
+
+# --- ARQ ---
+MAX_PACKETS_PER_BATCH = 8
+ARQ_WINDOW_SIZE = 1000
+ARQ_MAX_RTO_SECONDS = 3.0
+ARQ_CONTROL_INITIAL_RTO_SECONDS = 0.5
+ARQ_CONTROL_MAX_RTO_SECONDS = 2.0
+ARQ_INACTIVITY_TIMEOUT_SECONDS = 1800.0
+ARQ_DATA_PACKET_TTL_SECONDS = 2400.0
+ARQ_CONTROL_PACKET_TTL_SECONDS = 1200.0
+ARQ_DATA_NACK_REPEAT_SECONDS = 0.8
+ARQ_TERMINAL_DRAIN_TIMEOUT_SECONDS = 120.0
+ARQ_TERMINAL_ACK_WAIT_TIMEOUT_SECONDS = 90.0
+
+# --- Local DNS cache ---
+LOCAL_DNS_CACHE_MAX_RECORDS = 10000
+LOCAL_DNS_CACHE_TTL_SECONDS = 14400.0
+LOCAL_DNS_PENDING_TIMEOUT_SECONDS = 300.0
+LOCAL_DNS_CACHE_PERSIST_TO_FILE = true
+LOCAL_DNS_CACHE_FLUSH_INTERVAL_SECONDS = 60.0
+DNS_RESPONSE_FRAGMENT_TIMEOUT_SECONDS = 60.0
+
+# --- Logging ---
+LOG_LEVEL = "INFO"
+# 3.4.35 (field log 8 / the user's scan-behavior request): the engine writes
+# resolver_cache_*.log next to the config every session — the tested resolvers
+# with their MTUs. On the next connect MasterDnsEngine picks STARTUP_MODE
+# "logs" when a fresh cache exists (fast start from the known-good resolvers)
+# and "resolvers" otherwise (full scan). The engine falls back to a full scan
+# by itself when the cache yields no entries.
+LOG_TO_FILE = true
+LOG_BASED_MTU_VERIFY = true
+
+# 3.4.73: the same scan-log window and directory WhiteDNS gives the engine.
+LOG_SCAN_MAX_DAYS = 14
+LOG_SCAN_MAX_RESOLVERS = 128
+LOG_DIR = "logs"
+
+# --- Startup ---
+# STARTUP_MODE lives in the app's identity block (MasterDnsEngine.kt pins it
+# to "resolvers"); Burnt TOML rejects duplicate keys, so it must NOT be
+# repeated here. The fork's default "ask" is an interactive prompt.
