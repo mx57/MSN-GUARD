@@ -282,7 +282,7 @@ class EveryFieldReachesTheEngine(unittest.TestCase):
         self.assertNotIn('if (config.fastMode && hasFreshResolverCache(root)) "logs"', ENGINE)
         # 3.4.82: dynamic again — logs on a fresh cache, resolvers otherwise.
         self.assertIn("attempt(firstMode, whatFor(firstMode))", ENGINE)
-        self.assertIn(r'appendLine(\"STARTUP_MODE = \\\"$startupMode\\\"\")', ENGINE)
+        self.assertIn(r'appendLine(\"STARTUP_MODE = \"$startupMode\"")', ENGINE)
 
     def test_resolvers_land_in_the_file_the_engine_reads(self):
         self.assertIn('File(runDir, "client_resolvers.txt")', ENGINE)
@@ -474,8 +474,7 @@ class OneWayBar(unittest.TestCase):
         self.assertIn("visualState == OrbitDialView.State.CONNECTED ||", r)
         self.assertIn("visualState == OrbitDialView.State.DEGRADED", r)
         self.assertIn(
-            "sessionConnected -> BarRow(Strings.t(\"Connected\")", r
-        )
+            "sessionConnected -> BarRow(Strings.t(\"Connected\")", r)
         # Neither derivation may read the shared state on its own.
         self.assertNotIn("val isConnected = dnsRunning && !verifyInFlight", r)
         self.assertNotIn(
