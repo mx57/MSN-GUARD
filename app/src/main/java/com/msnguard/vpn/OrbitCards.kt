@@ -98,12 +98,21 @@ class ExitNodeCard(
         addView(flagView, LayoutParams(px(42), px(42)))
 
         val column = LinearLayout(context).apply { orientation = VERTICAL }
-        keyView = text(Strings.t("EXIT NODE"), 8.5f, Sculpt.withAlpha(palette.faint, 0.95f), medium = true, spacing = 0.14f)
+        keyView = text(Strings.t("EXIT NODE"), 8.5f, Sculpt.withAlpha(palette.faint, 0.95f), medium = true, spacing = 0.14f).apply {
+            // RTL ROW RULE (3.4.25): the card's texts follow the locale's
+            // start edge — without an explicit pin they stay physically left
+            // in Persian and read detached from the flag on the right.
+            gravity = Gravity.START
+        }
         ipView = text(Strings.t("not tunnelled"), 15f, palette.ink, medium = true, mono = true).apply {
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.START
+            textAlignment = TEXT_ALIGNMENT_VIEW_START
         }
-        locView = text(Strings.t("tap to refresh"), 10.5f, Sculpt.withAlpha(palette.faint, 0.9f))
+        locView = text(Strings.t("tap to refresh"), 10.5f, Sculpt.withAlpha(palette.faint, 0.9f)).apply {
+            gravity = Gravity.START
+        }
         column.addView(keyView)
         column.addView(ipView, LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -114,7 +123,8 @@ class ExitNodeCard(
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = px(1) })
         addView(column, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            leftMargin = px(12)
+            // RTL ROW RULE (3.4.25): flips with the locale direction.
+            marginStart = px(12)
         })
 
         spark = SparkLineView(context, palette.mint).apply { seed() }
@@ -125,6 +135,9 @@ class ExitNodeCard(
      * @param address raw address as reported by the trace endpoint; may be v4 or v6
      * @param countryCode two-letter code, or null/blank when unknown
      * @param tunnelled true when the tunnel is up, which changes the caption
+     * @param city exit city from the geo lookup (display only, may be null)
+     * @param isp exit network operator/ASN holder (display only, may be null)
+     * @param asn autonomous system, e.g. "AS13335" (display only, may be null)
      */
     fun render(
         address: String,
@@ -132,6 +145,9 @@ class ExitNodeCard(
         tunnelled: Boolean,
         measuring: Boolean = false,
         note: String? = null,
+        city: String? = null,
+        isp: String? = null,
+        asn: String? = null,
     ) {
         keyView.text = if (tunnelled) Strings.t("EXIT NODE") else Strings.t("YOUR IP")
         if (address.isBlank() || address == UNAVAILABLE) {
@@ -169,16 +185,26 @@ class ExitNodeCard(
         }
         flagView.text = IpFormatter.flag(countryCode)
         val country = countryCode?.trim()?.uppercase().orEmpty()
-        // Country only — city was explicitly not wanted, and the trace endpoint
-        // does not return one anyway.
-        locView.text = when {
-            country.isNotEmpty() && tunnelled -> Strings.tf("%s · tunnelled", country)
-            country.isNotEmpty() -> country
-            tunnelled -> Strings.t("tunnelled")
-            else -> Strings.t("not tunnelled")
+        // Detail line: country (or tunnelled flag) up front, then whatever the
+        // geo lookup knows — city, then ISP/ASN. Each piece is optional: a free
+        // endpoint may answer only some fields, and a private/unknown address
+        // answers none, in which case this is exactly the old country-only line.
+        // Joined with a middot so it stays a single readable caption.
+        val detail = buildList {
+            when {
+                country.isNotEmpty() && tunnelled -> add("$country · ${Strings.t("tunnelled")}")
+                country.isNotEmpty() -> add(country)
+                tunnelled -> add(Strings.t("tunnelled"))
+                else -> add(Strings.t("not tunnelled"))
+            }
+            city?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            isp?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            asn?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
         }
-        // Accessibility reads the full address; the visual is the shortened one.
-        contentDescription = "${keyView.text}: ${fit.full}${if (country.isNotEmpty()) "، $country" else ""}"
+        locView.text = detail.joinToString(" · ")
+        // Accessibility reads the full address and every detail piece.
+        contentDescription = "${keyView.text}: ${fit.full}" +
+            detail.joinToString(separator = " · ", prefix = " · ")
     }
 
     fun pushSample(value: Float) = spark.push(value)
@@ -269,7 +295,7 @@ class OrbitActionBar(
                 Gravity.CENTER,
             ))
             addView(cell, LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                leftMargin = if (index == 0) 0 else px(9)
+                marginStart = if (index == 0) 0 else px(9)
             })
         }
     }
@@ -355,17 +381,23 @@ class ChainModeCard(
         titleView = TextView(context).apply {
             text = Strings.t("PSIPHON OVER WARP")
             textSize = 11f
-            letterSpacing = spacing(0.1f)
+            letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.1f)
             typeface = Typefaces.medium(context)
             if (AppLanguage.current() != "en") {
                 setLineSpacing(0f, Typefaces.lineHeightMult())
             }
             setSingleLine(true)
+            // RTL ROW RULE (3.4.25): the card title pins to the START edge.
+            gravity = Gravity.START
+            textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
         }
         subtitleView = TextView(context).apply {
             textSize = 9.5f
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
+            // RTL ROW RULE: the subtitle sits under the START-pinned title.
+            gravity = Gravity.START
+            textAlignment = android.view.View.TEXT_ALIGNMENT_VIEW_START
         }
         column.addView(titleView)
         column.addView(subtitleView, LayoutParams(
@@ -373,13 +405,14 @@ class ChainModeCard(
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = px(1) })
         addView(column, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            leftMargin = px(11)
-            if (AppLanguage.current() != "en") rightMargin = px(14)
+            // RTL ROW RULE (3.4.25): start/end margins flip with the locale.
+            marginStart = px(11)
+            if (AppLanguage.current() != "en") marginEnd = px(14)
         })
 
         badgeView = TextView(context).apply {
             textSize = 8.5f
-            letterSpacing = spacing(0.12f)
+            letterSpacing = if (AppLanguage.current() == "fa") 0f else spacing(0.12f)
             typeface = Typefaces.medium(context)
             gravity = Gravity.CENTER
             setPadding(px(9), px(4), px(9), px(4))
@@ -416,7 +449,7 @@ class ChainModeCard(
      * selected. Repaints immediately for the same reason [setOuterSummary] does.
      */
     fun setInner(name: String) {
-        // Display name as given — the caller passes the localized "تور"/"سایفون"
+        // Display name as given — the caller passes the localized "Tor"/"Psiphon"
         // (or "Tor"/"Psiphon"); uppercasing here would break the Persian glyphs.
         innerName = name
         titleView.text = if (AppLanguage.current() == "en") {

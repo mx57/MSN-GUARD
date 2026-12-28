@@ -7,6 +7,9 @@ import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.View.LAYOUT_DIRECTION_RTL
+import android.view.View.TEXT_ALIGNMENT_VIEW_START
+import android.view.View.TEXT_ALIGNMENT_VIEW_END
 import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -45,7 +48,10 @@ class OrbitSectionHeader(
         // cards, so the settings page and the home page read as one design
         // language instead of two unrelated accents (mint tick vs blue frames).
         addView(TickView(context, palette.neonBlue), LayoutParams(dp(3), dp(13)).apply {
-            rightMargin = dp(9)
+            // 3.4.25 (audit §6.2): start/end margins flip with the layout
+            // direction; physical ones do not and put the gap on the wrong
+            // side of the value in RTL Persian.
+            marginEnd = dp(9)
         })
         addView(TextView(context).apply {
             this.text = text
@@ -112,6 +118,15 @@ class OrbitSettingsRow(
     value: String? = null,
     private val destructive: Boolean = false,
     iconRes: Int? = null,
+    /**
+     * 3.4.85: the light theme's frame colour for this row, or null.
+     *
+     * [MainActivity.navRow] hands each row the next accent off the page's own
+     * ramp; the row only draws it, and every state that already owned a stroke
+     * (pressed, focused) keeps owning one. Null is the dark theme, where the
+     * row draws `palette.divider` exactly as before.
+     */
+    private val frameAccent: Int? = null,
     onClick: () -> Unit,
 ) : LinearLayout(context) {
 
@@ -131,14 +146,14 @@ class OrbitSettingsRow(
             density,
             palette.surfaceVariant,
             16,
-            stroke = palette.divider,
+            stroke = frameAccent ?: palette.divider,
         )
 
         iconRes?.let { res ->
             addView(android.widget.ImageView(context).apply {
                 setImageResource(res)
                 setColorFilter(accent)
-            }, LayoutParams(dp(19), dp(19)).apply { rightMargin = dp(13) })
+            }, LayoutParams(dp(19), dp(19)).apply { marginEnd = dp(13) })
         }
 
         titleView = TextView(context).apply {
@@ -158,6 +173,14 @@ class OrbitSettingsRow(
                 maxLines = 2
                 ellipsize = null
             }
+            // RTL ROW RULE (3.4.25): the TITLE pins to the START edge of the
+            // row in EVERY locale. Without an explicit START gravity a Persian
+            // title right-aligns inside its wide box and reads as "centered in
+            // the middle of the row" — the exact bug in the screenshots.
+            // START follows the row's direction: right edge in fa, left in
+            // en/zh/ru. English layout is untouched (START == LEFT there).
+            gravity = Gravity.START
+            textAlignment = TEXT_ALIGNMENT_VIEW_START
         }
         addView(titleView, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -175,17 +198,27 @@ class OrbitSettingsRow(
                 maxLines = 2
                 ellipsize = null
             }
+            // RTL ROW RULE (3.4.25): the VALUE pins to the END edge — the
+            // opposite edge from the title, in every locale. English keeps
+            // its exact one-line look; fa/zh/ru keep the 2-line wrap.
+            gravity = Gravity.END
+            textAlignment = TEXT_ALIGNMENT_VIEW_END
             visibility = if (value.isNullOrBlank()) GONE else VISIBLE
         }
         // The value gets at most half the row: past that the title starts
         // truncating, and the title is what the user is scanning for.
+        // QOBEAR PATTERN (3.4.26): WRAP_CONTENT + END gravity — the box hugs
+        // the text and the title's weight pins it to the row's END edge
+        // (RIGHT in English, LEFT in Persian via supportsRtl). One line, the
+        // original fixed row height — the half-width/2-line variant made
+        // long Persian values wrap and grow the row.
         addView(valueView, LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(10) })
+        ).apply { marginStart = dp(10) })
 
         addView(ChevronGlyph(context, Sculpt.withAlpha(palette.muted, 0.8f)), LayoutParams(dp(18), dp(18)).apply {
-            leftMargin = dp(6)
+            marginStart = dp(6)
         })
 
         contentDescription = listOfNotNull(title, value).joinToString(", ")
@@ -221,7 +254,8 @@ class OrbitSettingsRow(
                 palette.surfaceVariant
             },
             16,
-            stroke = if (pressed) Sculpt.withAlpha(palette.primary, 0.55f) else palette.divider,
+            stroke = if (pressed) Sculpt.withAlpha(palette.primary, 0.55f)
+                else frameAccent ?: palette.divider,
             pressed = pressed,
         )
     }
@@ -232,7 +266,7 @@ class OrbitSettingsRow(
             density,
             palette.surfaceVariant,
             16,
-            stroke = if (gainFocus) palette.primary else palette.divider,
+            stroke = if (gainFocus) palette.primary else frameAccent ?: palette.divider,
             strokeWidth = if (gainFocus) 2 else 1,
         )
     }
@@ -322,6 +356,8 @@ class OrbitToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    /** 3.4.85: the light theme's frame colour for this row, or null. */
+    private val frameAccent: Int? = null,
     private val onToggle: (Boolean) -> Unit,
 ) : LinearLayout(context) {
 
@@ -339,12 +375,15 @@ class OrbitToggleRow(
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(16), dp(12), dp(14), dp(12))
-        background = Sculpt.sculptedBackground(density, palette.surfaceVariant, 16, stroke = palette.divider)
+        background = Sculpt.sculptedBackground(density, palette.surfaceVariant, 16, stroke = frameAccent ?: palette.divider)
 
         subtitleView = TextView(context).apply {
             text = subtitle
             textSize = 12.5f
             setTextColor(Sculpt.withAlpha(palette.muted, 0.95f))
+            // RTL ROW RULE: the subtitle sits under the START-pinned title.
+            gravity = Gravity.START
+            textAlignment = TEXT_ALIGNMENT_VIEW_START
         }
         val texts = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -356,6 +395,9 @@ class OrbitToggleRow(
                 if (AppLanguage.current() != "en") {
                     setLineSpacing(0f, Typefaces.lineHeightMult())
                 }
+                // RTL ROW RULE: title pins to the row's START edge.
+                gravity = Gravity.START
+                textAlignment = TEXT_ALIGNMENT_VIEW_START
             })
             addView(subtitleView, LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -376,7 +418,7 @@ class OrbitToggleRow(
             addView(thumb)
             setOnClickListener { toggle() }
         }
-        addView(track, LayoutParams(trackWidth, trackHeight).apply { leftMargin = dp(12) })
+        addView(track, LayoutParams(trackWidth, trackHeight).apply { marginStart = dp(12) })
 
         renderSwitch()
         // Tapping anywhere on the row toggles it. A 27dp track is a small target
@@ -398,10 +440,44 @@ class OrbitToggleRow(
         renderSwitch()
     }
 
-    private fun restingThumbX(): Float =
-        if (isOn) (trackWidth - thumbSize - thumbInset).toFloat() else thumbInset.toFloat()
+    private fun restingThumbX(): Float {
+        // RTL ROW RULE (3.4.25): the track mirrors with the layout direction,
+        // so "on" is the end nearest the row's END edge — left in Persian.
+        // Physical translationX does not flip by itself.
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        return if (isOn) {
+            if (rtl) thumbInset.toFloat() else (trackWidth - thumbSize - thumbInset).toFloat()
+        } else {
+            if (rtl) (trackWidth - thumbSize - thumbInset).toFloat() else thumbInset.toFloat()
+        }
+    }
 
     private fun renderSwitch() {
+        // 3.4.85: on the light theme this is the DNS page's switch.
+        //
+        // The dark neon track is right on a near-black card and wrong on a white
+        // one: `primary` there is the teal, and the lit thumb is
+        // `primaryContainer` — near-black — so "on" read as a dirty black pill.
+        // [DnsControlStyle] pins the four colours the DNS pages already use
+        // (light-blue track with a dark thumb for on, the platform pair plus a
+        // real outline for off), so both states say what they are on white.
+        // The dark theme falls through to the code it has always had.
+        if (palette.isLight) {
+            track.background = Sculpt.sculptedBackground(
+                density,
+                if (isOn) DnsControlStyle.SWITCH_TRACK_ON else DnsControlStyle.SWITCH_TRACK_OFF,
+                999,
+                stroke = if (isOn) Sculpt.lighten(palette.primary, 0.25f)
+                    else Sculpt.blend(palette.divider, palette.muted, 0.55f),
+            )
+            thumb.background = Sculpt.sculptedBackground(
+                density,
+                if (isOn) DnsControlStyle.SWITCH_THUMB_ON else DnsControlStyle.SWITCH_THUMB_OFF,
+                999,
+                stroke = null,
+            )
+            return
+        }
         track.background = Sculpt.sculptedBackground(
             density,
             if (isOn) palette.primary else Sculpt.withAlpha(palette.canvas, 0.85f),

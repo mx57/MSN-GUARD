@@ -32,7 +32,7 @@ object CoreConfig {
      * Only one listener can occupy a port, so this must not duplicate anything
      * that can be up at the same time. The internal block is contiguous:
      * [SOCKS_PORT] 1819, [CHAIN_SOCKS_PORT] 1820, 1822/1823 Tor, 1824 xray under
-     * SHARD, 1825 [ShardSocksFront], 1826 the anytls sidecar, 1827
+     * SHARD, 1825 [ShardSocksFront], 1826 Warp exit (xray), 1827
      * [WarpUdpgwFront]. That leaves 1828 as the next free slot, and it is safe
      * because this front only ever runs on the Hev/Zeptun WARP path, where none
      * of those are bound.
@@ -57,9 +57,12 @@ object CoreConfig {
     /**
      * Which outer transport last carried the chain on this device.
      *
-     * An index into [CHAIN_OUTER_LADDER]. The next connect starts there instead of
-     * walking the whole ladder again, so a SIM that needs WireGuard pays the MASQUE
-     * timeout only once, ever.
+     * An index into [CHAIN_OUTER_LADDER], written with the transport's name
+     * alongside it ([MsnGuardVpnService]'s `chain_outer_transport`) so a ladder
+     * reorder cannot make the index lie. Since 3.4.69 this is history, not a
+     * starting point: every automatic raise begins at MASQUE regardless, and
+     * nothing reads it to decide a connect — it survives for a support log and
+     * for the settings backup.
      */
     const val CHAIN_OUTER_PREF = "chain_outer_index"
 
@@ -67,18 +70,16 @@ object CoreConfig {
      * Which transport last carried a PLAIN (unchained) tunnel far enough to move
      * real bytes, as a `CHAIN_OUTER_LADDER` entry — or absent if none ever has.
      *
-     * Separate key from [CHAIN_OUTER_PREF] because they are different measurements
-     * and must not overwrite each other:
+     * Separate key from [CHAIN_OUTER_PREF] because they are different measurements:
      *
      *  - [CHAIN_OUTER_PREF] = "this transport carried Psiphon **inside** it". Direct
      *    evidence about the chain.
      *  - this key = "this transport reached the internet on this carrier **on its
-     *    own**". Weaker evidence for the chain — carrying Psiphon is a harder job
-     *    than carrying ordinary traffic — but far better than the static ladder
-     *    order when the chain has no history yet.
+     *    own**".
      *
-     * So the chain's own memory always wins; this is only consulted when it is
-     * absent. See [MsnGuardVpnService.raiseOuterLeg].
+     * Since 3.4.69 the ladder always starts at MASQUE, so this no longer chooses a
+     * starting rung; it stays as the record of what this carrier has carried, for
+     * diagnostics.
      *
      * Written only after the byte threshold in
      * [MsnGuardVpnService.recordWorkingPlainTransport] — a handshake is not
@@ -102,6 +103,66 @@ object CoreConfig {
      */
     const val MIM_ARMED_PREF = "mim_armed"
     const val MIM_ARMED_DEFAULT = false
+
+    /**
+     * Whether WoW runs gool over MASQUE (foreign exit) instead of classic
+     * wireguard-in-wireguard (local, Iranian exit).
+     *
+     * OFF by default (3.2.43, the user's call): the field logs showed the
+     * armed direction is the experiment, not the promised outcome — the
+     * classic carrier is the state WoW always connected with. A user who
+     * wants the masque carrier arms the card once and the explicit ON is
+     * remembered — never quietly disarmed.
+     */
+    const val GOOL_OVER_MASQUE_PREF = "gool_over_masque"
+    const val GOOL_OVER_MASQUE_DEFAULT = false
+
+    /**
+     * The Lantern DNS region (3.3.3). This is not a cosmetic setting: the
+     * locale string the sidecar is started with IS the DNS choice — verified
+     * in Radiance's vpn/dnsoptions.go: FAIR/ZHCN/CN/IR → AliDNS 223.5.5.5,
+     * RU/RURU → Yandex 77.88.8.8, anything else → Quad9 DoH 9.9.9.9 (which
+     * Iranian DPI resets — the 3.3.1 mid-session EOF cascade). The reference
+     * project has no Europe/America/Asia DNS variants, exactly these three
+     * families, so these are the choices offered. "auto" keeps the radio-based
+     * detection of 3.3.2 (SIM / network country IR → fa-IR; abroad the device
+     * locale passes through unchanged, exactly like the reference app).
+     * Iran is the default: Quad9 DoH is what the field logs showed failing.
+     */
+    const val LANTERN_DNS_REGION = "lantern_dns_region"
+
+    /** The chosen region's coreName; see [LANTERN_DNS_REGION]. */
+    fun lanternDnsRegion(context: Context): String =
+        context.profiled().getString(LANTERN_DNS_REGION, "iran") ?: "iran"
+
+    /**
+     * Which server pool Lantern draws (3.3.7): "iran" (default) — the sidecar
+     * presents no country identity, so Lantern geo-serves the pinned IR pool
+     * from the device's own IP — or "global", where LanternEngine sets
+     * RADIANCE_COUNTRY and the config fetch presents a non-IR identity
+     * (x-lantern-client-country) and draws the worldwide free pool. Read when
+     * the sidecar process starts: applies at the next connect.
+     */
+    const val LANTERN_POOL = "lantern_server_pool"
+
+    /** The chosen pool's coreName; see [LANTERN_POOL]. */
+    fun lanternPool(context: Context): String =
+        context.profiled().getString(LANTERN_POOL, "iran") ?: "iran"
+
+    /**
+     * WireGuard over MASQUE (3.2.45): the WireGuard carrier's twin of
+     * [GOOL_OVER_MASQUE_PREF] — armed, a WireGuard connect runs wireguard
+     * INSIDE the masque tunnel (identity registered through it) on exactly the
+     * engine path the WoW card arms, instead of a plain wireguard tunnel.
+     *
+     * OFF by default: plain wireguard is the state every WireGuard build
+     * shipped with; the masque carrier is opt-in and remembered.
+     */
+    const val WG_OVER_MASQUE_PREF = "wireguard_over_masque"
+    const val WG_OVER_MASQUE_DEFAULT = false
+
+    fun wgOverMasque(context: Context): Boolean =
+        context.profiled().getBoolean(WG_OVER_MASQUE_PREF, WG_OVER_MASQUE_DEFAULT)
 
     /** The core's protocol name for masque-over-masque. */
     const val MIM_PROTOCOL = "mim"
@@ -169,6 +230,122 @@ object CoreConfig {
     // use in env() and WG_PORTS falls back to the engine built-ins.
     const val PTECH_WG_PORTS = "2408,500,1701,4500"
 
+    // ── MASQUE SNI (3.4.67) ───────────────────────────────────────────────
+    // The TLS name a MASQUE handshake puts in its ClientHello. Only the name
+    // changes: the HTTP :authority of the CONNECT request stays
+    // cloudflareaccess.com (the engine's own contract, quic.rs).
+    //
+    // It is a per-connect value, so it rides the env map — no engine change and
+    // no new engine flag. `www.cloudflare.com`, what every build before this
+    // one sent, is blocked for masque-h2 on Iranian carriers, which is why the
+    // shipped default is the name that answered there.
+    const val MASQUE_SNI_PREF = "masque_sni"
+    const val MASQUE_SNI_DEFAULT = "chatgpt.com"
+
+    /**
+     * The preset TLS names, in the order the Warp Setting page shows them.
+     *
+     * The first entry is [MASQUE_SNI_DEFAULT]. Duplicates were dropped when the
+     * list was drawn up, so every name here is unique and every one is a domain
+     * — the page can render them without re-validating.
+     *
+     * `www.cloudflare.com` closes the list. It is what every build before 3.4.67
+     * sent, and on today's Iranian carriers it is blocked for masque-h2 — but a
+     * block is a property of the moment, not of the name, so the pick stays on
+     * the list instead of hiding behind the custom field.
+     */
+    val MASQUE_SNI_PRESETS: List<String> = listOf(
+        "chatgpt.com",
+        "www.chatgpt.com",
+        "chat.openai.com",
+        "ws.chatgpt.com",
+        "android.chat.openai.com",
+        "tcr9i.chat.openai.com",
+        "chess.com",
+        "cloudflareinsights.com",
+        "grok.com",
+        "elsevier.com",
+        "qaraati.ir",
+        "iranva.ir",
+        "app.hubspot.com",
+        "masterwow.ir",
+        "ilovepdf.com",
+        "tgju.org",
+        "hcaptcha.com",
+        "github.com",
+        "sciencedirect.com",
+        "researchgate.net",
+        "hyundai.com",
+        "verizon.com",
+        "scopus.com",
+        "sourceforge.net",
+        "speedtest.net",
+        "npmjs.com",
+        "tandfonline.com",
+        "speedtest.org",
+        "yahoo.com",
+        // 3.4.68: the name every build before 3.4.67 sent. Blocked for masque-h2
+        // on today's Iranian carriers, but the list is where a pick belongs.
+        "www.cloudflare.com",
+    )
+
+    /**
+     * [raw] as the TLS name a MASQUE handshake may send, or null when it is not
+     * one.
+     *
+     * Mirrors the engine's own `masque_sni_of` (core/aether/src/quic.rs) step
+     * for step, because anything this lets through is handed to the core
+     * verbatim and a value the core refuses fails the whole connect instead of
+     * showing a settings error: trim, drop ONE trailing dot, then reject a name
+     * that is empty, still ends in a dot, parses as an IP, or is not a domain by
+     * `valid_domain` — labels of 1..63 ASCII letters/digits/`-`/`_`, 253 bytes
+     * in all.
+     */
+    fun masqueSniOf(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        val name = value.removeSuffix(".")
+        if (name.endsWith('.') || isIpLiteral(name) || !isDomainName(name)) return null
+        return name
+    }
+
+    /**
+     * Four dot-separated numbers.
+     *
+     * `valid_domain` cannot tell `1.2.3.4` from a domain — it is four valid
+     * labels — so the engine checks `parse::<IpAddr>` first and so must we,
+     * or an address would reach the ClientHello. IPv6 needs no branch: its
+     * colons already fail the label check.
+     */
+    private fun isIpLiteral(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it in '0'..'9' }
+        }
+    }
+
+    /** The engine's `valid_domain`, spelled out: ASCII letters/digits/`-`/`_`. */
+    private fun isDomainName(value: String): Boolean {
+        if (value.isEmpty() || value.length > 253) return false
+        return value.split('.').all { label ->
+            label.isNotEmpty() && label.length <= 63 && label.all { char ->
+                char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9' || char == '-' || char == '_'
+            }
+        }
+    }
+
+    /**
+     * The TLS name to send right now: the stored one when the engine would
+     * accept it, else [MASQUE_SNI_DEFAULT].
+     *
+     * Never returns an invalid name — a stored value can go stale (older build,
+     * synced prefs, hand-edited file) and the fallback is silent on purpose: the
+     * user's next connect must work, not fail on a settings value.
+     */
+    fun masqueSni(context: Context): String =
+        masqueSniOf(context.profiled().getString(MASQUE_SNI_PREF, MASQUE_SNI_DEFAULT).orEmpty())
+            ?: MASQUE_SNI_DEFAULT
+
     fun warpTransportOf(protocol: String): WarpTransport? = when (protocol.trim().lowercase()) {
         "masque", "mim" -> WarpTransport.MASQUE
         "wireguard", "wg" -> WarpTransport.WIREGUARD
@@ -235,6 +412,49 @@ object CoreConfig {
         context.profiled()
             .getBoolean(MIM_ARMED_PREF, MIM_ARMED_DEFAULT)
 
+    /** Whether WoW runs gool over MASQUE (foreign exit). See [GOOL_OVER_MASQUE_PREF]. */
+    fun goolOverMasque(context: Context): Boolean =
+        context.profiled()
+            .getBoolean(GOOL_OVER_MASQUE_PREF, GOOL_OVER_MASQUE_DEFAULT)
+
+    /**
+     * The obfuscation profile used when the user has never picked one.
+     *
+     * WireGuard (W1) ships Aggressive: in the field run that motivated this, a
+     * single WireGuard session on an Iranian carrier held for roughly half an
+     * hour on Aggressive, while the same network under Balanced dropped about
+     * every ten seconds. Every other transport keeps Balanced — WoW/Gool and
+     * the chained outer legs are not touched, and MASQUE/MIM never receive a
+     * NOIZE value at all (see [obfuscationForEnv]).
+     *
+     * This is a DEFAULT only. A stored `obfuscation_profile` always wins, so a
+     * user who explicitly picked Balanced stays on Balanced; nothing is
+     * rewritten behind their back.
+     */
+    fun defaultObfuscationProfile(protocol: String?, chainedOuterLeg: Boolean = false): String =
+        if (!chainedOuterLeg && (protocol == "wireguard" || protocol == "wg")) "aggressive" else "balanced"
+
+    /**
+     * The AETHER_NOIZE value for this connect, or null when the transport takes
+     * none.
+     *
+     * [storedProfile] is the raw pref: empty means "never picked", and only then
+     * does the transport default apply. [chainedOuterLeg] is the Psiphon-over-WARP
+     * outer leg, which keeps its previous Balanced default so that chain's setup
+     * cost does not change.
+     */
+    fun obfuscationForEnv(
+        storedProfile: String,
+        protocol: String?,
+        isMasqueForEnv: Boolean,
+        chainedOuterLeg: Boolean = false,
+    ): String? {
+        if (isMasqueForEnv) return null
+        val chosen = storedProfile.trim()
+        if (chosen.isNotEmpty()) return chosen
+        return defaultObfuscationProfile(protocol, chainedOuterLeg)
+    }
+
     fun json(context: Context, protocol: String? = null): String =
         json(context, protocol, listenOverride = null, socksProxyForCore = "")
 
@@ -256,8 +476,19 @@ object CoreConfig {
         fun text(key: String, fallback: String = "") =
             prefs.getString(key, fallback)?.trim().orEmpty()
         val effectiveProtocol = when {
-            protocol == null -> text("default_protocol", "wireguard")
             protocol == "masque" && mimArmed(context) -> MIM_PROTOCOL
+            // WireGuard over MASQUE (3.2.45): the engine runs the armed-WoW
+            // path (wireguard inside the masque tunnel), and the service keys
+            // its whole setup off this protocol field — so a WireGuard
+            // selection armed with the masque carrier reads "gool" here and
+            // every downstream branch (SOCKS-front prep, MTU method, udpgw,
+            // lastconn) takes the proven WoW-over-MASQUE shape. Covers the
+            // null-protocol entry points too (tile, quick reconnect): they
+            // must not silently run plain wireguard over an armed card.
+            (protocol == "wireguard" ||
+                (protocol == null && text("default_protocol", "wireguard") == "wireguard")) &&
+                wgOverMasque(context) -> "gool"
+            protocol == null -> text("default_protocol", "wireguard")
             else -> protocol
         }
         return org.json.JSONObject().apply {
@@ -265,6 +496,20 @@ object CoreConfig {
             // here keeps currentProtocol/protocol parsing and lastResult fallbacks
             // working and avoids {} in logs/notifications.
             put("protocol", effectiveProtocol)
+            // The carrier cards (3.2.45) map a WireGuard selection onto "gool"
+            // for the engine — but env() decides which CARRIER that gool runs
+            // on by reading the ORIGINAL selection's pref, and a bare "gool"
+            // here reads the WoW card's pref and pins classic WIW (3.2.45 field
+            // log: the armed WireGuard run connected through warp-in-warp with
+            // an IR exit instead of the masque carrier). The original selection
+            // rides along as selected_protocol; envFromEffectiveConfig prefers
+            // it. Absent for every other protocol — WoW runs read "gool" here
+            // because the user picked gool.
+            if (effectiveProtocol == "gool" &&
+                (protocol ?: text("default_protocol", "wireguard")) == "wireguard"
+            ) {
+                put("selected_protocol", "wireguard")
+            }
             put("config_path", java.io.File(context.filesDir, "aether.toml").absolutePath)
             put("listen", if (listenOverride != null) "127.0.0.1:$listenOverride" else "${proxyBindHost(context)}:${sharedSocksPort(context)}")
             put("scan_mode", text("default_scan_mode", "balanced"))
@@ -277,7 +522,10 @@ object CoreConfig {
             if (socksProxyForCore.isNotBlank()) put("socks_proxy", socksProxyForCore)
             text("manual_endpoint").ifBlank { null }?.let { put("forced_peer", it) }
             text("manual_inner_endpoint").ifBlank { null }?.let { put("forced_inner_peer", it) }
-            put("obfuscation_profile", text("obfuscation_profile", "balanced"))
+            // Default follows the transport: plain WireGuard reads Aggressive,
+            // everything else stays Balanced. A stored value still wins here.
+            put("obfuscation_profile", text("obfuscation_profile",
+                defaultObfuscationProfile(effectiveProtocol, chainedOuterLeg = listenOverride != null)))
             put("tls_curve_preset", text("tls_curve_preset", "chrome"))
             put("wireguard_data_check", prefs.getBoolean("wireguard_data_check", true))
             put("log_level", text("log_level", "info"))
@@ -315,17 +563,27 @@ object CoreConfig {
         // anything, i.e. on a first connect — and WireGuard now leads the rail,
         // so a disagreement here would build a MASQUE config under a UI showing
         // WireGuard selected.
-        // Masque-over-masque: when the user armed the second hop, a MASQUE
-        // connect becomes a MIM connect. Rewritten here rather than by the
-        // callers so the tile, the dial and a quick reconnect cannot miss it.
-        val effectiveProtocol = if (
-            (protocol ?: text("default_protocol", "wireguard")) == "masque" &&
-            mimArmed(context)
-        ) {
-            MIM_PROTOCOL
-        } else {
-            protocol ?: text("default_protocol", "wireguard")
+        // WireGuard over MASQUE (3.2.45): the armed WireGuard card reuses the
+        // armed-WoW engine path — wireguard inside the masque tunnel — so both
+        // carrier cards funnel into the same "gool" protocol and the same
+        // masque-shaped env below. MIM rewrites MASQUE the same way (see
+        // [MIM_ARMED_PREF]); the carrier arming rewrites WireGuard.
+        val originalProtocol = protocol ?: text("default_protocol", "wireguard")
+        val effectiveProtocol = when {
+            originalProtocol == "masque" && mimArmed(context) -> MIM_PROTOCOL
+            originalProtocol == "wireguard" && wgOverMasque(context) -> "gool"
+            else -> originalProtocol
         }
+
+        // WoW mode: gool over MASQUE (engine `WarpInWarp if !gool_classic()`:
+        // masque outer, wireguard identity registered THROUGH the tunnel, so
+        // the exit is foreign) or classic wireguard-in-wireguard. The pref
+        // decides; AETHER_GOOL_MODE below is what actually tells the engine.
+        // WireGuard over MASQUE arms the very same carrier (3.2.45), so the
+        // armed flag covers either card.
+        val masqueCarrierArmed =
+            (originalProtocol == "gool" && goolOverMasque(context)) ||
+            (originalProtocol == "wireguard" && wgOverMasque(context))
 
         val out = LinkedHashMap<String, String>()
 
@@ -341,15 +599,15 @@ object CoreConfig {
         // everything else -> masque.
         out["AETHER_PROTOCOL"] = effectiveProtocol
 
-        // FCAE sets this for gool (core/fcae-ffi/runtime/src/config.rs:
-        // `set("AETHER_GOOL_MODE", (cfg.protocol == FcaeProtocol::Gool).then_some("classic"))`),
-        // and the engine's own gool_classic() reads it: without it, "gool" is
-        // WARP-in-MASQUE (the `WarpInWarp if !gool_classic()` arm), which dials a
-        // MASQUE handshake this carrier kills. Classic gool — WireGuard carried
-        // inside WireGuard — is what the WoW label actually promises and what the
-        // scan + AETHER_WG_PEER path is built for, so name it explicitly the way
-        // FCAE does.
-        if (effectiveProtocol == "gool") {
+        // Classic gool selection. The engine's gool_classic() flips to
+        // wireguard-in-wireguard on AETHER_GOOL_MODE=classic; without the
+        // variable "gool" is WARP-in-MASQUE — masque outer, wireguard carried
+        // inside, identity registered through the tunnel for a FOREIGN exit
+        // (upstream Aether v2.3.0 --gool). The Gool Over MASQUE card owns the
+        // choice now: ON leaves the variable unset (foreign exit), OFF pins
+        // classic exactly the way FCAE does — the scan + AETHER_WG_PEER path
+        // classic WoW was built for.
+        if (effectiveProtocol == "gool" && !masqueCarrierArmed) {
             out["AETHER_GOOL_MODE"] = "classic"
         }
 
@@ -390,18 +648,25 @@ object CoreConfig {
         out["AETHER_SCAN"] = text("default_scan_mode", "balanced")
         // Masque in Iran: always H2 and always IPv4 (hardcoded, 2026-10-10). Other
         // transports keep the user's choice; masque/mim ignore it.
-        val isMasqueForEnv = effectiveProtocol == "masque" || effectiveProtocol == MIM_PROTOCOL
+        // Gool over MASQUE runs on the engine's masque carrier (run_gool_tunnel
+        // dials the outer hop exactly the way plain MASQUE does), so it needs
+        // the same masque-shaped env: v4 scan (masque's standing rule), H2
+        // transport, no aethernoize, ECH off, the H2-fragment knobs. Without
+        // this the masque handshake would run on the wireguard-shaped env.
+        val isMasqueForEnv = effectiveProtocol == "masque" || effectiveProtocol == MIM_PROTOCOL ||
+            (effectiveProtocol == "gool" && masqueCarrierArmed)
         out["AETHER_IP"] = if (isMasqueForEnv) "v4" else text("default_scan", "both")
 
         // Obfuscation (aethernoize). off/light/balanced/aggressive/firewall/gfw;
         // the engine defaults wireguard to "firewall" and masque to "balanced".
         // PattNG parity: MASQUE over H2 takes no obfuscation at all (UDP-only).
         // MSN hardcodes masque to H2, so skip NOIZE for masque/mim.
-        if (!isMasqueForEnv) {
-            text("obfuscation_profile").ifBlank { "balanced" }.let {
-                out["AETHER_NOIZE"] = it
-            }
-        }
+        obfuscationForEnv(
+            storedProfile = text("obfuscation_profile"),
+            protocol = originalProtocol,
+            isMasqueForEnv = isMasqueForEnv,
+            chainedOuterLeg = listenOverride != null,
+        )?.let { out["AETHER_NOIZE"] = it }
 
         // Manual obfuscation overrides. 2.3.0 exposes only the profile through
         // AETHER_NOIZE; the jc/jmin/jmax knobs the old JSON config carried are
@@ -414,18 +679,35 @@ object CoreConfig {
         // MASQUE gateway to the WireGuard rung, where it cannot work — so the
         // chain's outer legs always scan.
         if (listenOverride == null) {
-            text("manual_endpoint").ifBlank { "" }.takeIf { it.isNotBlank() }?.let {
-                // The engine splits AETHER_PEER across protocols: AETHER_PEER is
-                // the masque peer, AETHER_WG_PEER the wireguard one. Set both so
-                // a manual endpoint reaches whichever transport the user picked.
-                out["AETHER_PEER"] = it
-                out["AETHER_WG_PEER"] = it
+            // A manual endpoint entered on WoW names a wireguard-style peer for
+            // the CLASSIC stack. In gool-over-masque the outer hop is a masque
+            // dial and AETHER_PEER would force that peer into it (probe
+            // skipped, straight handshake), so the outer scans on its own and
+            // AETHER_WG_PEER is simply unread there. Pinning is a classic-WoW
+            // feature; gool-over-masque ignores the field the way the engine
+            // does.
+            if (!masqueCarrierArmed) {
+                text("manual_endpoint").ifBlank { "" }.takeIf { it.isNotBlank() }?.let {
+                    // The engine splits AETHER_PEER across protocols: AETHER_PEER is
+                    // the masque peer, AETHER_WG_PEER the wireguard one. Set both so
+                    // a manual endpoint reaches whichever transport the user picked.
+                    out["AETHER_PEER"] = it
+                    out["AETHER_WG_PEER"] = it
+                }
             }
             // The inner hop of a nested transport. Empty means "same as the
             // outer", which is the behaviour every version before this had —
             // so an unset field changes nothing for existing users.
             text("manual_inner_endpoint").ifBlank { "" }.takeIf { it.isNotBlank() }?.let {
-                out["AETHER_WIW_INNER_PEER"] = it
+                if (masqueCarrierArmed) {
+                    // The engine's gool_inner_peers reads AETHER_GOOL_INNER.
+                    // AETHER_WIW_INNER_PEER must NOT be set here: its mere
+                    // presence makes the engine's gool_classic() flip the whole
+                    // run back to wireguard-in-wireguard.
+                    out["AETHER_GOOL_INNER"] = it
+                } else {
+                    out["AETHER_WIW_INNER_PEER"] = it
+                }
                 out["AETHER_MIM_INNER_PEER"] = it
             }
         }
@@ -509,8 +791,10 @@ object CoreConfig {
         // REVERT: delete this whole block → engine falls back to built-ins.
         run {
             val sm = warpScannerMode(context)
-            val isMasqueEnv = effectiveProtocol == "masque" || effectiveProtocol == MIM_PROTOCOL
-            if (isMasqueEnv) return@run // Masque/MiM: always engine CIDRs + hard v4, scanner choice never applies
+            // Gool over MASQUE is a masque-carrier run (3.2.39): WG Ptech
+            // CIDRs/ports would steer the OUTER masque hunt off the working
+            // gateway pool — engine CIDRs + hard v4, exactly like masque/mim.
+            if (isMasqueForEnv) return@run
             val isPtechV4 = sm == WARP_SCANNER_MODE_PTECH_V4
             val isPtechV6 = sm == WARP_SCANNER_MODE_PTECH_V6
             if (isPtechV4) {
@@ -533,9 +817,15 @@ object CoreConfig {
 
         // Masque SNI (DPI bypass): engine reads AETHER_MASQUE_SNI as the ClientHello SNI for
         // MASQUE handshakes (H2 + H3). PattNG 512726 changed default from
-        // consumer-masque.cloudflareclient.com to www.cloudflare.com; set explicitly, only for masque/mim.
-        if (effectiveProtocol == "masque" || effectiveProtocol == MIM_PROTOCOL) {
-            out["AETHER_MASQUE_SNI"] = "www.cloudflare.com"
+        // consumer-masque.cloudflareclient.com to www.cloudflare.com; set explicitly, only for
+        // masque/mim — and for gool over MASQUE, whose outer hop is the same H2 handshake.
+        //
+        // 3.4.67: the name comes from the user's Warp Setting pick, validated the
+        // way the engine validates it; an unusable stored value falls back to
+        // the default instead of failing the connect. One name covers all three
+        // MASQUE-shaped carries — they all run this handshake.
+        if (isMasqueForEnv) {
+            out["AETHER_MASQUE_SNI"] = masqueSniOf(text(MASQUE_SNI_PREF, MASQUE_SNI_DEFAULT)) ?: MASQUE_SNI_DEFAULT
         }
 
         // Traffic counters for the WARP path: socks.rs add_up/add_down is
@@ -708,6 +998,13 @@ object CoreConfig {
     ): Map<String, String> {
         val json = runCatching { org.json.JSONObject(overridesJson) }.getOrElse { org.json.JSONObject() }
         val proto = json.optString("protocol").ifBlank { null }
+        // The carrier mapping (3.2.45) writes the engine's protocol as "gool"
+        // for an armed WireGuard selection; env() reads the ORIGINAL selection
+        // to decide which carrier that gool runs on. Without this, a bare
+        // "gool" reads the WoW card's pref — off — and pins classic WIW: the
+        // 3.2.45 field log's armed WireGuard run connected through
+        // warp-in-warp with an IR exit instead of the masque carrier.
+        val selected = json.optString("selected_protocol").ifBlank { proto }
         val peer = json.optString("forced_peer").ifBlank { null }
         val w = runCatching { json.optString("socks_proxy").ifBlank { null } }.getOrNull()
         // socks_proxy was written as a plain `127.0.0.1:port` listener without a
@@ -721,7 +1018,7 @@ object CoreConfig {
         }
         val base = env(
             context,
-            protocol = proto,
+            protocol = selected,
             listenOverride = listenOverride,
             socksProxyForCore = upstream ?: "",
             localUdpAssociate = localUdpAssociate,
@@ -729,9 +1026,18 @@ object CoreConfig {
         if (peer != null) {
             val ov = LinkedHashMap(base)
             // Mirrors the old JSON -> engine mapping: a manual pin reached both
-            // AETHER_PEER and AETHER_WG_PEER.
-            ov["AETHER_PEER"] = peer
-            ov["AETHER_WG_PEER"] = peer
+            // AETHER_PEER and AETHER_WG_PEER. On the masque carrier both are
+            // meaningless-to-harmful (AETHER_PEER would force a wireguard-style
+            // peer into the masque outer dial, probe skipped), and env() already
+            // drops the manual endpoint there — so the forced-peer injection
+            // sits behind the same gate. Either carrier card arms it (an armed
+            // WireGuard run reads selected_protocol "wireguard" above).
+            val carrierArmed = (selected == "gool" && goolOverMasque(context)) ||
+                (selected == "wireguard" && wgOverMasque(context))
+            if (!carrierArmed) {
+                ov["AETHER_PEER"] = peer
+                ov["AETHER_WG_PEER"] = peer
+            }
             return ov
         }
         return base
@@ -769,6 +1075,19 @@ object CoreConfig {
             // Warp Setting register job: must not leak into the next normal connect,
             // otherwise the engine would just `--register` and exit without a tunnel.
             "AETHER_REGISTER",
+            // Carrier-mode keys (3.2.39 field log): the engine keeps ONE process
+            // env across connects, and AETHER_GOOL_MODE=classic from a
+            // Gool-over-Masque OFF connect survived into the next ON connect —
+            // the engine ran wireguard-in-wireguard again and the exit stayed
+            // IR. The same leak family covers the peer pins: AETHER_WIW_*
+            // presence alone flips gool_classic() true, and a stale
+            // AETHER_GOOL_INNER / AETHER_MIM_INNER_PEER / AETHER_PEER /
+            // AETHER_WG_PEER from a manual endpoint or a pinned transport
+            // would steer a connect that never asked for it.
+            "AETHER_GOOL_MODE", "AETHER_GOOL_INNER",
+            "AETHER_WIW_OUTER_PEER", "AETHER_WIW_INNER_PEER", "AETHER_WIW_PEERS",
+            "AETHER_MIM_INNER_PEER", "AETHER_PEER", "AETHER_WG_PEER",
+            "AETHER_MASQUE_SNI",
         )
         for (key in clearIfAbsent) if (key !in map) NativeCore.clearEnv(key)
     }
@@ -792,22 +1111,24 @@ object CoreConfig {
         json(context, protocol, listenOverride = CHAIN_SOCKS_PORT)
 
     /**
-     * The outer transports tried, in order, until one carries Psiphon.
+     * The outer transports tried, in order, until one carries Psiphon or Tor.
      *
-     * Ordered by user request (alpha46): WireGuard leads the DEFAULT auto
-     * ladder — the cheapest, fastest rung and the one the user wants tried
-     * first; `masque` follows (HTTP/3 over UDP/443, then HTTP/2 over TCP/443
-     * with TLS fragmentation, gateway cache + last-known-good endpoint); and
-     * `gool` last: WARP-on-WARP stacks two tunnels under the inner tunnel —
-     * the slowest rung, only worth reaching when the single-layer ones are
-     * blocked.
+     * Ordered by user request (3.4.69): MASQUE leads the auto ladder. HTTP/2
+     * over TCP/443 with a name the user chooses and TLS fragmentation is the
+     * rung that gets through this carrier's filter, and it is the one the
+     * one-click default is built around; WireGuard follows (the cheapest
+     * single-layer rung); `gool` last — WARP-on-WARP stacks two tunnels under
+     * the inner tunnel, the slowest rung, only worth reaching when the
+     * single-layer ones are blocked.
      *
-     * The rung that works is remembered per device (CHAIN_OUTER_PREF), so
-     * this ordering only decides the very first attempt; a pinned
-     * transport (chain_outer_mode) is unaffected — that is still the user's
-     * manual choice and bypasses the ladder entirely.
+     * Every automatic raise starts at the head of this list (see
+     * `raiseOuterLeg`): the rung that last worked is remembered per device
+     * (CHAIN_OUTER_PREF / CHAIN_OUTER_TRANSPORT_PREF) as history for a support
+     * log, but it no longer decides where the walk begins. A pinned transport
+     * (chain_outer_mode) is unaffected — that is the user's manual choice and
+     * bypasses the ladder entirely.
      */
-    val CHAIN_OUTER_LADDER = listOf("wireguard", "masque", "gool")
+    val CHAIN_OUTER_LADDER = listOf("masque", "wireguard", "gool")
 
     /**
      * Which transport the user pinned for the chain's outer leg, or "auto".
@@ -850,10 +1171,10 @@ object CoreConfig {
      * Shared by both Psiphon paths (plain and chained) on purpose: the question
      * "which country do you want to come out in" has the same answer either way.
      *
-     * Read only on the chained path, though — see
-     * [MsnGuardVpnService.armRegionPhase]. A plain Psiphon connect always takes
-     * whichever server answers first, which is the fastest path and the behaviour
-     * that predates this setting.
+     * [MsnGuardVpnService.armRegionPhase] reads it on both plain and chained
+     * connects. The service tries the preferred region once, then drops the filter
+     * and continues with its normal ladder so a country preference cannot prevent
+     * the tunnel from connecting.
      */
     const val EGRESS_REGION_PREF = "psiphon_egress_region"
 
@@ -1196,7 +1517,7 @@ object CoreConfig {
      * Ports the user's proxy-mode port box must refuse.
      *
      * 1822 and 1823 are Tor's; 1824 is xray's under SHARD and 1825 is the SHARD
-     * front-end tun2socks dials; 1826 is the anytls sidecar's listener; the
+     * front-end tun2socks dials; 1826 is the Warp exit's xray listener; the
      * 211xx/212xx blocks are the SHARD race's probe listeners. 7300 is udpgw,
      * and [HTTP_PROXY_PORT] is the LAN HTTP listener.
      */
